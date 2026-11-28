@@ -152,6 +152,9 @@ const SCENE_HAS_DIFFUSE_TRANSMISSION: bool = false;
 // Some material has a `dispersion` in its extension record (FORMAT-v2.md), so each path carries a hero wavelength. `false` is
 // the safe default for the same reason, and the kernel is then the one without dispersion, bit for bit.
 const SCENE_HAS_DISPERSION: bool = false;
+// Some material carries an `occlusionMap` (`base_color_tex = occlusion_tex + 1` in its extension record). `false` compiles
+// occlusion sampling out completely.
+const SCENE_HAS_OCCLUSION_MAP: bool = false;
 const SCENE_HAS_NORMAL_MAP: bool = true;
 // False when the frame leaves KERNEL_FLAG_TEXTURE_MIPS off: the ray cone and the trilinear lookup then compile out. Left in
 // as run-time branches they cost a fogged, textured scene about five times the sampling time though it never used them.

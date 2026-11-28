@@ -252,14 +252,16 @@ Includes all Principled BSDF v2 fields needed for Cycles parity:
 
 The record above has no free word, so a field added later does not change its stride. A scene whose materials use **diffuse transmission** (a thin sheet that lets diffuse light through, such as a curtain, a leaf or a lampshade) or **dispersion** (see below) appends a second run of `material_count` records of the same 256 bytes to the `materials` buffer: extension record `m` sits at record index `material_count + m`, and `material_count` in the header still counts the first run only. A scene without it sends the buffer it always did (`material_count` records), so its tables are byte-identical to a build without the feature. The host tells the two apart by the buffer length (`>= 2 * material_count * 256`), and the kernel's `SCENE_HAS_DIFFUSE_TRANSMISSION` constant is rewritten to `false` for the rest, so their pipelines contain none of the code.
 
-Only four words of an extension record are read; the others are `0`:
+Only six words of an extension record are read; the others are `0`:
 
 | Byte Offset | WGSL Type | Field (name of the word it reuses) | Description |
 | ---: | :--- | :--- | :--- |
 | `0` | `vec3<f32>` | `base_color` | Linear RGB colour of the light that leaves through the far side |
 | `12` | `f32` | `metallic` | Diffuse transmission weight `[0, 1]`: the share of the diffuse layer that goes to the far side |
 | `16` | `f32` | `roughness` | `dispersion` of the material, `>= 0`: `20 / Abbe number`, as glTF `KHR_materials_dispersion` and the Principled BSDF `Dispersion` of Blender 5.3 give it (`0` = one index for every wavelength) |
+| `20` | `f32` | `ior` | `occlusionStrength` `[0, 1]` when an occlusion map is attached (`0` = no effect) |
 | `192` | `u32` | `flags` | `1=TINTS_BASE_COLOR`: the colour multiplies the base colour of the shading point (a map or a vertex colour included) instead of replacing it; the packer sets it when the material gives no `diffuseTransmissionColor` |
+| `208` | `i32` | `base_color_tex` | `occlusionTex + 1` (`0` = no occlusion map, `>= 1` = texture index `stored - 1`), so zeroed extension records stay unoccluded |
 
 The kernel splits the diffuse layer at the weight `w`: the reflecting diffuse lobe keeps `(1 - w)` of its weight and a `LOBE_DIFFUSE_TRANSMISSION` lobe takes `w * colour` times the same layer weight, so the specular layers above the diffuse keep their strength. The lobe is a cosine lobe on the side of the shading normal away from the viewer, with value and pdf `cos / pi` (Cycles' Translucent BSDF); a sample must also leave through the far side of the geometric normal. A sample of it counts as a transmission bounce and leaves the medium of the path alone, and the light tree and the MIS pdf of the previous bounce treat the shading point as transmissive. The weight is read as `diffuseTransmission` and the colour as `diffuseTransmissionColor` on a part's material (`job-input.mjs` checks the ranges: a number from `0` to `1`, three numbers from `0` to `1`).
 
