@@ -65,6 +65,9 @@ const KERNEL_FLAG_HAS_GRID_VOLUME: u32 = 8192u;
 // vertex, crosses a smooth glass or mirror bounce and reaches an emitter counts nothing. Clear (default): none of this exists in the
 // compiled kernel (the host sets `FRAME_HAS_CAUSTIC_LIGHT_TRACING` to false), so the image is the one without the option, bit for bit.
 const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 16384u;
+// Set when the scene shows a flat camera background (`cameraBackground`, stored after the environment CDF table) on
+// camera-visible rays while keeping the environment map and sun for indirect light and reflections.
+const KERNEL_FLAG_FLAT_CAMERA_BACKGROUND: u32 = 32768u;
 
 // `KernelParamsV2.filter_type` values.
 const FILTER_BOX: u32 = 0u;

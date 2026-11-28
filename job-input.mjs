@@ -204,12 +204,14 @@ export function buildJobNativeInput(scene, camera, options, pack, resolveTexture
 export function buildFlattenedJobNativeInput(scene, camera, options, pack, resolveTexture) {
   const carriedFields = carriedMaterialFieldsOfScene(scene, resolveTexture);
   // The sample count goes into the kernel parameters, as it does when the kernel upgrades the tables itself.
+  const cameraBackground = options.cameraBackground !== undefined ? options.cameraBackground : scene?.cameraBackground;
   const upgradeOptions = {
     ...(options.directLighting === undefined ? {} : { directLighting: options.directLighting }),
     ...(options.filterGlossy === undefined ? {} : { filterGlossy: options.filterGlossy }),
     ...(options.samples === undefined ? {} : { samples: options.samples }),
     ...(options.textureMips === undefined ? {} : { textureMips: options.textureMips }),
     ...(options.texturePoolMaxBytes === undefined ? {} : { texturePoolMaxBytes: options.texturePoolMaxBytes }),
+    ...(cameraBackground === undefined || cameraBackground === null ? {} : { cameraBackground }),
   };
   return upgradeNativeInputV1ToV2(buildNativeV1Tables(scene, camera, options, withVirtualAtlas(pack)), upgradeOptions, carriedFields, scene.partRayVisibility ?? null);
 }
