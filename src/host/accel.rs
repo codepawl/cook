@@ -290,7 +290,8 @@ fn place_tlas_instances(acceleration: &mut CyclesAcceleration, instance_bytes: &
 
 fn check_instance_table_holds_session_instances(acceleration: &CyclesAcceleration, instance_bytes: &[u8]) -> Result<()> {
     let instance_count = acceleration.instance_mesh_indices.len();
-    if instance_count == 0 || instance_bytes.len() != instance_count * INSTANCE_RECORD_BYTES {
+    let base_bytes = instance_count * INSTANCE_RECORD_BYTES;
+    if instance_count == 0 || (instance_bytes.len() != base_bytes && instance_bytes.len() != 2 * base_bytes) {
         return Err(failure(format!(
             "The instance table must hold the session's {instance_count} instances of {INSTANCE_RECORD_BYTES} bytes to rebuild the TLAS; got {} bytes.",
             instance_bytes.len()

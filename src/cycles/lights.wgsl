@@ -14,6 +14,8 @@ struct LgtDirectSample {
   target_instance: u32,
   target_triangle: u32,
   cast_shadow: u32,
+  lamp_pass_lo: u32,
+  lamp_pass_hi: u32,
 }
 
 fn lgt_empty_sample() -> LgtDirectSample {
@@ -27,6 +29,8 @@ fn lgt_empty_sample() -> LgtDirectSample {
   sample.target_instance = INVALID_INDEX;
   sample.target_triangle = INVALID_INDEX;
   sample.cast_shadow = 1u;
+  sample.lamp_pass_lo = 0u;
+  sample.lamp_pass_hi = 0u;
   return sample;
 }
 
@@ -708,7 +712,19 @@ fn lgt_sample_analytic_light_at(
     return lgt_empty_sample();
   }
   if (light.light_type == LIGHT_TYPE_POINT || light.light_type == LIGHT_TYPE_SPOT) {
-    return lgt_sample_point_or_spot_light(light, shading_pos, sample_uv);
+    var out = lgt_sample_point_or_spot_light(light, shading_pos, sample_uv);
+    if (SCENE_HAS_LAMP_SHADOW_PASS && light.light_type == LIGHT_TYPE_POINT) {
+      let lamp_bit_plus_one = (light.flags >> LIGHT_LAMP_BIT_SHIFT) & LIGHT_LAMP_BIT_MASK;
+      if (lamp_bit_plus_one > 0u) {
+        let lamp_bit = lamp_bit_plus_one - 1u;
+        if (lamp_bit < 32u) {
+          out.lamp_pass_lo = 1u << lamp_bit;
+        } else if (lamp_bit < 64u) {
+          out.lamp_pass_hi = 1u << (lamp_bit - 32u);
+        }
+      }
+    }
+    return out;
   }
   if (light.light_type == LIGHT_TYPE_AREA_RECT || light.light_type == LIGHT_TYPE_AREA_DISK) {
     return lgt_sample_area_light(light, shading_pos, sample_uv);

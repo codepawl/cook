@@ -354,6 +354,18 @@ fn int_thin_glass_shadow_transmittance(
   return fresnel.transmittance * transmission_layer_weight;
 }
 
+fn int_instance_passes_lamp_light(inst_idx: u32, lamp_pass_lo: u32, lamp_pass_hi: u32) -> bool {
+  if (!SCENE_HAS_LAMP_SHADOW_PASS || (lamp_pass_lo == 0u && lamp_pass_hi == 0u)) {
+    return false;
+  }
+  let ext_idx = kernel_params.instance_count + inst_idx;
+  if (ext_idx >= arrayLength(&instances)) {
+    return false;
+  }
+  let lamp_ext = instances[ext_idx];
+  return ((lamp_ext.light_group_mask_lo & lamp_pass_lo) | (lamp_ext.light_group_mask_hi & lamp_pass_hi)) != 0u;
+}
+
 fn int_trace_shadow(
   ray_origin: vec3<f32>,
   ray_dir: vec3<f32>,
@@ -363,6 +375,8 @@ fn int_trace_shadow(
   target_instance: u32,
   target_triangle: u32,
   path_transparent_bounces: u32,
+  lamp_pass_lo: u32,
+  lamp_pass_hi: u32,
 ) -> vec3<f32> {
   let step_eps = max(kernel_params.ray_epsilon, 1.0e-6);
   let shadow_t_max = select(1.0e30, max(max_distance - step_eps, 0.0), max_distance < 1.0e29);
@@ -389,7 +403,8 @@ fn int_trace_shadow(
         let candidate = rayQueryGetCandidateIntersection(&query);
         let cand_inst_idx = int_resolve_instance_index(candidate.instance_custom_data, candidate.instance_index);
         let cand_inst = instances[cand_inst_idx];
-        if ((cand_inst.visibility_flags & INSTANCE_VISIBILITY_SHADOW) == 0u) {
+        if ((cand_inst.visibility_flags & INSTANCE_VISIBILITY_SHADOW) == 0u
+          || int_instance_passes_lamp_light(cand_inst_idx, lamp_pass_lo, lamp_pass_hi)) {
           continue;
         }
         let cand_tri_idx = int_resolve_triangle_index(cand_inst, candidate.geometry_index, candidate.primitive_index);
@@ -420,7 +435,8 @@ fn int_trace_shadow(
 
       if ((hit_inst_idx == self_instance && hit_tri_idx == self_triangle && committed.t < 1.0e-3)
         || (hit_inst_idx == target_instance && hit_tri_idx == target_triangle)
-        || (hit_inst.visibility_flags & INSTANCE_VISIBILITY_SHADOW) == 0u) {
+        || (hit_inst.visibility_flags & INSTANCE_VISIBILITY_SHADOW) == 0u
+        || int_instance_passes_lamp_light(hit_inst_idx, lamp_pass_lo, lamp_pass_hi)) {
         current_t_min = committed.t + step_eps;
         continue;
       }
@@ -835,6 +851,8 @@ fn int_direct_sample_visibility(
     sample.target_instance,
     sample.target_triangle,
     transparent_bounces,
+    sample.lamp_pass_lo,
+    sample.lamp_pass_hi,
   );
 }
 
@@ -966,6 +984,8 @@ fn int_accumulate_volume_direct_sample(
       sample.target_instance,
       sample.target_triangle,
       transparent_bounces,
+      sample.lamp_pass_lo,
+      sample.lamp_pass_hi,
     );
   }
   *radiance += int_clamp_contribution(unshadowed * visibility, i32(bounce));
@@ -1175,6 +1195,8 @@ fn int_trace_caustic_photon(pixel_x: u32, pixel_y: u32, sample_index: u32, photo
             point.triangle_index,
             INVALID_INDEX,
             INVALID_INDEX,
+            0u,
+            0u,
             0u,
           );
           let contribution = throughput * bsdf.value * camera_visibility * (connection.area_weight / photon_total);
