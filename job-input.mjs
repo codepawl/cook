@@ -16,7 +16,7 @@ const DEFAULT_IRIDESCENCE_THICKNESS = 400;
 // Record fields a material may set by their record names; a material that leaves one out keeps the record default.
 const RECORD_FIELDS = Object.freeze([
   'specularIorLevel', 'diffuseRoughness', 'f82Tint', 'f82Metallic', 'coatTint', 'coatIor', 'coatNormalScale', 'bumpDistance',
-  'thinWalled', 'multiscatterGgx', 'transparentShadow', 'emissiveMis',
+  'occlusionStrength', 'thinWalled', 'multiscatterGgx', 'transparentShadow', 'emissiveMis',
 ]);
 
 function isWhite(color) {
@@ -133,6 +133,7 @@ function layerTextures(material, resolved, resolveTexture) {
   if (material.anisotropy > 0) keep('anisotropy', resolveTexture(material.layerMaps?.anisotropyTexture));
   if (hasColor(material.sheenColor) && sheenMapFitsTheSlot(material)) keep('sheenColorRoughness', resolveTexture(material.layerMaps?.sheenColorTexture));
   if (material.bumpDistance > 0) keep('bump', resolveTexture(material.bumpMap));
+  if (material.occlusionStrength !== 0) keep('occlusion', resolveTexture(material.occlusionMap ?? material.occlusionTexture));
   return textures;
 }
 

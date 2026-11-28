@@ -548,6 +548,22 @@ fn closure_material_dispersion(material_index: u32) -> f32 {
   return 0.0;
 }
 
+// Material ambient occlusion factor (`1.0 + occlusion_strength * (tex.r - 1.0)`), applied to indirect lighting only.
+// Stored in the extension record as `base_color_tex = occlusion_tex + 1` and `ior = occlusion_strength` so zeroed
+// extension records stay unoccluded (`1.0`).
+fn closure_eval_occlusion(point: ptr<function, ShadingPoint>) -> f32 {
+  if (!SCENE_HAS_OCCLUSION_MAP || arrayLength(&materials) < 2u * kernel_params.material_count) {
+    return 1.0;
+  }
+  let ext = materials[kernel_params.material_count + (*point).material_index];
+  if (ext.base_color_tex <= 0) {
+    return 1.0;
+  }
+  let tex_r = clamp(closure_sample_texture(ext.base_color_tex - 1, point).r, 0.0, 1.0);
+  let strength = clamp(ext.ior, 0.0, 1.0);
+  return clamp(1.0 + strength * (tex_r - 1.0), 0.0, 1.0);
+}
+
 // `wavelength_um` is the hero wavelength of the path (micrometres); a scene without dispersion ignores it.
 fn closure_build(point: ptr<function, ShadingPoint>, wo: vec3<f32>, wavelength_um: f32) -> Closure {
   var closure: Closure;

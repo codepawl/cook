@@ -47,6 +47,7 @@ const MAT_THIN_FILM_THICKNESS_BYTE: usize = 88; // f32[22]
 const MAT_SHEEN_WEIGHT_BYTE: usize = 108;       // f32[27]
 const MAT_FLAGS_BYTE: usize = 192;             // u32[48]
 const MAT_ALPHA_MODE_BYTE: usize = 196;        // u32[49]
+const MAT_BASE_COLOR_TEX_BYTE: usize = 208;    // i32[52], `occlusion_tex + 1` in an extension record
 const MAT_METALLIC_ROUGHNESS_TEX_BYTE: usize = 212; // i32[53]
 const MAT_NORMAL_TEX_BYTE: usize = 216;        // i32[54]
 const MAT_EMISSION_TEX_BYTE: usize = 220;      // i32[55]
@@ -333,6 +334,7 @@ pub(crate) struct SceneSpecialization {
     has_emission_map: bool,
     has_diffuse_transmission: bool,
     has_dispersion: bool,
+    has_occlusion_map: bool,
     max_closure_lobes: u32,
     max_closure_candidates: u32,
     has_finite_lights: bool,
@@ -349,6 +351,13 @@ fn extension_run_has_word(materials: &[u8], material_count: usize, word_byte: us
     (0..material_count).any(|material| {
         let base = (material_count + material) * MATERIAL_RECORD_STRIDE;
         read_f32_le(materials, base + word_byte) > 0.0
+    })
+}
+
+fn extension_run_has_positive_i32(materials: &[u8], material_count: usize, word_byte: usize) -> bool {
+    (0..material_count).any(|material| {
+        let base = (material_count + material) * MATERIAL_RECORD_STRIDE;
+        read_i32_le(materials, base + word_byte) > 0
     })
 }
 
@@ -376,10 +385,11 @@ pub(crate) fn scan_scene_specialization(input: &NativeTraceInputV2) -> SceneSpec
     // transmission (FORMAT-v2.md, "Material extension records"); each material then adds at most one lobe for the far side.
     let has_extension_records = mat_count > 0 && mats.len() >= 2 * mat_count * MATERIAL_RECORD_STRIDE;
     let has_dispersion = has_extension_records && extension_run_has_word(mats, mat_count, MAT_ROUGHNESS_BYTE);
-    // A table whose extension records carry dispersion only (a prism, a gem) compiles none of the diffuse transmission code. A
-    // table with neither keeps the lobe, as every table with extension records did before dispersion existed.
+    let has_occlusion_map = has_extension_records && extension_run_has_positive_i32(mats, mat_count, MAT_BASE_COLOR_TEX_BYTE);
+    // A table whose extension records carry dispersion and/or occlusion only compiles none of the diffuse transmission code. A
+    // table with none of them keeps the lobe, as every table with extension records did before dispersion existed.
     let has_diffuse_transmission = has_extension_records
-        && (extension_run_has_word(mats, mat_count, MAT_METALLIC_BYTE) || !has_dispersion);
+        && (extension_run_has_word(mats, mat_count, MAT_METALLIC_BYTE) || (!has_dispersion && !has_occlusion_map));
     let diffuse_transmission_lobe = u32::from(has_diffuse_transmission);
     let mut max_closure_lobes: u32 = if mat_count > 0 { 1 } else { DEFAULT_CLOSURE_LOBES };
     let mut max_closure_candidates: u32 = if mat_count > 0 { 1 } else { MAX_CLOSURE_CANDIDATE_LOBES };
@@ -536,6 +546,7 @@ pub(crate) fn scan_scene_specialization(input: &NativeTraceInputV2) -> SceneSpec
         has_emission_map,
         has_diffuse_transmission,
         has_dispersion,
+        has_occlusion_map,
         max_closure_lobes,
         max_closure_candidates,
         has_finite_lights,
@@ -573,6 +584,7 @@ pub(crate) fn specialize_kernel_source(source: &str, scene: &SceneSpecialization
         has_emission_map,
         has_diffuse_transmission,
         has_dispersion,
+        has_occlusion_map,
         max_closure_lobes,
         max_closure_candidates,
         has_finite_lights,
@@ -621,6 +633,9 @@ pub(crate) fn specialize_kernel_source(source: &str, scene: &SceneSpecialization
     }
     if has_dispersion {
         result = result.replace("const SCENE_HAS_DISPERSION: bool = false;", "const SCENE_HAS_DISPERSION: bool = true;");
+    }
+    if has_occlusion_map {
+        result = result.replace("const SCENE_HAS_OCCLUSION_MAP: bool = false;", "const SCENE_HAS_OCCLUSION_MAP: bool = true;");
     }
     // Defaults to `false` like the two above: a pack with no grid volumes compiles to the kernel it had before they existed.
     if has_grid_volume {

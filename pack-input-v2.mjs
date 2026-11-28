@@ -836,9 +836,10 @@ function resolveDiffuseTransmission(material) {
  * One 256 B extension record (`FORMAT-v2.md`, "Material extension records"): the weight where `metallic` sits in a material
  * record, the colour where `base_color` sits and the extension flags where `flags` sits.
  */
-function packMaterialExtensionRecord(diffuseTransmission, dispersion) {
+function packMaterialExtensionRecord(diffuseTransmission, dispersion, occlusion) {
   const buffer = new ArrayBuffer(STRUCT_STRIDES_V2.material);
   const f32 = new Float32Array(buffer);
+  const i32 = new Int32Array(buffer);
   const u32 = new Uint32Array(buffer);
   if (diffuseTransmission) {
     f32[0] = diffuseTransmission.color[0];
@@ -849,28 +850,37 @@ function packMaterialExtensionRecord(diffuseTransmission, dispersion) {
   }
   // The word where `roughness` sits in a material record.
   f32[4] = dispersion;
+  if (occlusion && occlusion.texIndex >= 0 && occlusion.strength > 0) {
+    // The words where `ior` and `base_color_tex` sit in a material record (`texIndex + 1` so zero stays "none").
+    f32[5] = occlusion.strength;
+    i32[52] = occlusion.texIndex + 1;
+  }
   return new Uint8Array(buffer);
 }
 
 /**
- * The material table of a list of packed records. When any record carries diffuse transmission or dispersion, a second run of
- * `records.length` extension records follows the records (the header's `materialCount` still counts the first run only);
- * otherwise the table is the records alone, as it always was.
+ * The material table of a list of packed records. When any record carries diffuse transmission, dispersion or occlusion,
+ * a second run of `records.length` extension records follows the records (the header's `materialCount` still counts the first
+ * run only); otherwise the table is the records alone, as it always was.
  */
 function packMaterialTable(materialRecords) {
   const stride = STRUCT_STRIDES_V2.material;
   const usesDiffuseTransmission = materialRecords.some(record => record.diffuseTransmission);
   const usesDispersion = materialRecords.some(record => record.dispersion > 0);
-  const hasExtensionRecords = usesDiffuseTransmission || usesDispersion;
+  const usesOcclusionMap = materialRecords.some(record => record.occlusionTex >= 0 && record.occlusionStrength > 0);
+  const hasExtensionRecords = usesDiffuseTransmission || usesDispersion || usesOcclusionMap;
   const runCount = Math.max(1, materialRecords.length);
   const table = new Uint8Array(runCount * stride * (hasExtensionRecords ? 2 : 1));
   materialRecords.forEach((record, index) => table.set(record.bytes, index * stride));
   if (hasExtensionRecords) {
     materialRecords.forEach((record, index) => {
-      table.set(packMaterialExtensionRecord(record.diffuseTransmission, record.dispersion), (runCount + index) * stride);
+      const occlusion = record.occlusionTex >= 0 && record.occlusionStrength > 0
+        ? { texIndex: record.occlusionTex, strength: record.occlusionStrength }
+        : null;
+      table.set(packMaterialExtensionRecord(record.diffuseTransmission, record.dispersion, occlusion), (runCount + index) * stride);
     });
   }
-  return { table, usesDiffuseTransmission, usesDispersion };
+  return { table, usesDiffuseTransmission, usesDispersion, usesOcclusionMap };
 }
 
 // The kernel never reads `shadow_terminator_offset`, so a nonzero value would render like 0 and look like a Cycles mismatch.
@@ -947,6 +957,11 @@ export function packMaterialRecordV2(material = {}, textureCollector = null) {
   const subsurface = resolveSubsurfaceFields(material, baseColor);
   const diffuseTransmission = resolveDiffuseTransmission(material);
   const dispersion = resolveDispersion(material);
+  let occlusionStrength = material.occlusionStrength ?? 1;
+  if (typeof occlusionStrength !== 'number' || !Number.isFinite(occlusionStrength) || occlusionStrength < 0 || occlusionStrength > 1) {
+    throw new RangeError(`occlusionStrength must be a number from 0 to 1, got ${JSON.stringify(material.occlusionStrength)}.`);
+  }
+  occlusionStrength = occlusionStrength > 0 ? occlusionStrength : 0;
   const normalScale = resolveNormalScale(material.normalScale);
   const coatNormalScale = Number(material.coatNormalScale ?? 1);
   const bumpDistance = Math.max(0, Number(material.bumpDistance ?? 0));
@@ -988,6 +1003,9 @@ export function packMaterialRecordV2(material = {}, textureCollector = null) {
   const bumpTex = collector
     ? collector.addTexture(material.bumpTexture ?? material.bumpMap, false)
     : { index: Number(material.bumpTex ?? -1), meanLinearRgb: [1, 1, 1] };
+  const occlusionTex = collector
+    ? collector.addTexture(occlusionStrength > 0 ? (material.occlusionTexture ?? material.occlusionMap) : null, false)
+    : { index: Number(material.occlusionTex ?? -1), meanLinearRgb: [1, 1, 1] };
 
   // The kernel reads the alpha of the base colour map itself (its alpha channel). `alpha_tex` is a separate map read through its
   // red channel, so pointing it at the base colour map would multiply the alpha by the colour's red (and, for an sRGB map, by its
@@ -1116,6 +1134,8 @@ export function packMaterialRecordV2(material = {}, textureCollector = null) {
     diffuseTransmission,
     dispersion,
     hasEmission: emissionStrength > 0 && luminance(emissionColor) > 0,
+    occlusionTex: occlusionStrength > 0 ? occlusionTex.index : -1,
+    occlusionStrength: occlusionTex.index >= 0 ? occlusionStrength : 0,
     isEmissive: (flags & MATERIAL_FLAG_EMISSIVE_MIS) !== 0 && luminance(meanEmissiveRadiance) > 0,
     meanEmissiveRadiance,
   };
@@ -3179,6 +3199,8 @@ function materialRecordsAreEqual(first, second) {
   if (first.meanEmissiveRadiance.some((value, channel) => !Object.is(value, second.meanEmissiveRadiance[channel]))) return false;
   if (!diffuseTransmissionsAreEqual(first.diffuseTransmission, second.diffuseTransmission)) return false;
   if (!Object.is(first.dispersion, second.dispersion)) return false;
+  if (!Object.is(first.occlusionTex, second.occlusionTex)) return false;
+  if (!Object.is(first.occlusionStrength, second.occlusionStrength)) return false;
   const firstWords = materialRecordWords(first.bytes);
   const secondWords = materialRecordWords(second.bytes);
   for (let index = 0; index < firstWords.length; index++) {
@@ -3692,6 +3714,7 @@ const CARRIED_TEXTURE_SLOTS = Object.freeze([
   ['sheenColorRoughness', 'sheenColorRoughnessTex', true],
   ['anisotropy', 'anisotropyTex', false],
   ['bump', 'bumpTex', false],
+  ['occlusion', 'occlusionTex', false],
 ]);
 
 /**
