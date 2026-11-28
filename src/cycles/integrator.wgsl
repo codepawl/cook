@@ -1676,6 +1676,7 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         break;
       }
 
+      let surface_occlusion = select(1.0, closure_eval_occlusion(&point), SCENE_HAS_OCCLUSION_MAP);
       let picks_through_tree = lgt_use_light_tree() && (kernel_params.light_count + kernel_params.emissive_triangle_count) > 0u;
       let closure_has_transmission = (SCENE_HAS_GLASS || SCENE_HAS_DIFFUSE_TRANSMISSION) && int_closure_has_transmission(&closure);
       // The white-noise sampler hands out draws in order, not by slot, so skipping the loop would shift the draws that follow it.
@@ -1717,6 +1718,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
           if (SCENE_HAS_ENV_IMPORTANCE && kernel_params.env_width > 0u && kernel_params.env_height > 0u && kernel_params.background_mis_weight > 0.0) {
             smp_seek(&rng, step, SMP_SLOT_ENVIRONMENT);
             direct_sample = lgt_sample_environment(point.position, smp_next_4d(&rng));
+            if (SCENE_HAS_OCCLUSION_MAP) {
+              direct_sample.radiance *= surface_occlusion;
+            }
           }
         }
         if (pick_one_shadow_ray) {
@@ -1754,6 +1758,14 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
 
       let is_singular = int_is_singular_bsdf_sample(&closure, &point, bsdf_sample);
       throughput *= bsdf_sample.eval / bsdf_sample.pdf;
+      if (SCENE_HAS_OCCLUSION_MAP) {
+        let is_singular_transmission = is_singular
+          && bsdf_sample.sampled_lobe_type == LOBE_GLASS_GGX
+          && dot(point.geometric_normal, bsdf_sample.wi) < 0.0;
+        if (!is_singular_transmission) {
+          throughput *= surface_occlusion;
+        }
+      }
       if (FRAME_HAS_CAUSTIC_LIGHT_TRACING) {
         if (!is_singular) {
           lt_left_surface_vertex = true;
