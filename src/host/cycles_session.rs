@@ -656,11 +656,11 @@ impl CyclesSession {
         let tlas_dirty = instance_plan.as_ref().is_some_and(|plan| plan.tlas_dirty);
         let acceleration_rebuilt = held_instance_count > 0 && (geometry_plan.is_some() || tlas_dirty);
         if let (true, Some(bytes)) = (acceleration_rebuilt, new_instances) {
-            if bytes.len() != held_instance_count * INSTANCE_RECORD_BYTES {
+            let base_bytes = held_instance_count * INSTANCE_RECORD_BYTES;
+            if bytes.len() != base_bytes && bytes.len() != 2 * base_bytes {
                 return Err(failure(format!(
-                    "The new instances table holds {} bytes but the acceleration structure holds {held_instance_count} instances ({} bytes). Create a new session for this input.",
+                    "The new instances table holds {} bytes but the acceleration structure holds {held_instance_count} instances ({base_bytes} bytes). Create a new session for this input.",
                     bytes.len(),
-                    held_instance_count * INSTANCE_RECORD_BYTES
                 )));
             }
         }

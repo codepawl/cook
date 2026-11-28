@@ -108,6 +108,8 @@ const LIGHT_FLAG_SOFT_FALLOFF: u32 = 32u;
 // Bits 8..15 of `LightRecord.flags`: the light's own bounce limit as `limit + 1`, `0` for none (FORMAT-v2.md section 6).
 const LIGHT_BOUNCE_LIMIT_SHIFT: u32 = 8u;
 const LIGHT_BOUNCE_LIMIT_MASK: u32 = 255u;
+const LIGHT_LAMP_BIT_SHIFT: u32 = 16u;
+const LIGHT_LAMP_BIT_MASK: u32 = 127u;
 
 // `MaterialRecord.flags` bits.
 const MATERIAL_FLAG_MULTISCATTER_GGX: u32 = 1u;
@@ -167,6 +169,7 @@ const SCENE_HAS_ANALYTIC_LIGHTS: bool = true;
 const SCENE_HAS_FINITE_LIGHTS: bool = true;
 const SCENE_HAS_ENV_IMPORTANCE: bool = true;
 const SCENE_HAS_LIGHT_LINKING: bool = true;
+const SCENE_HAS_LAMP_SHADOW_PASS: bool = false;
 const SCENE_HAS_LIGHT_TREE: bool = true;
 // Frame setting, not scene: false unless the frame's `kernel_flags` carry KERNEL_FLAG_CAUSTIC_LIGHT_TRACING. `true` is the safe default.
 const FRAME_HAS_CAUSTIC_LIGHT_TRACING: bool = true;

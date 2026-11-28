@@ -188,9 +188,15 @@ export function buildJobNativeInput(scene, camera, options, pack, resolveTexture
     textureMips: options.textureMips,
     texturePoolMaxBytes: options.texturePoolMaxBytes,
   });
-  const instances = scene.instances.map(instance => {
+  const instances = scene.instances.map((instance, index) => {
     const lightMask = reducedMaterials.materialLightMasks[instance.materialIndex] ?? ALL_LIGHT_GROUPS;
-    return { ...instance, lightMask, lightMaskHi: lightMask === ALL_LIGHT_GROUPS ? ALL_LIGHT_GROUPS : 0 };
+    const lampLightMaskLo = scene.lampLightMasks?.[index] ?? 0;
+    return {
+      ...instance,
+      lightMask,
+      lightMaskHi: lightMask === ALL_LIGHT_GROUPS ? ALL_LIGHT_GROUPS : 0,
+      ...(lampLightMaskLo !== 0 ? { lampLightMaskLo } : {}),
+    };
   });
   const { fireflyClamp, ...packOptions } = options;
   return buildNativeInputV2(scene, camera, { ...packOptions, instances, reducedMaterials });
@@ -205,6 +211,7 @@ export function buildFlattenedJobNativeInput(scene, camera, options, pack, resol
   const carriedFields = carriedMaterialFieldsOfScene(scene, resolveTexture);
   // The sample count goes into the kernel parameters, as it does when the kernel upgrades the tables itself.
   const cameraBackground = options.cameraBackground !== undefined ? options.cameraBackground : scene?.cameraBackground;
+  const lampLightMasks = options.lampLightMasks !== undefined ? options.lampLightMasks : scene?.lampLightMasks;
   const upgradeOptions = {
     ...(options.directLighting === undefined ? {} : { directLighting: options.directLighting }),
     ...(options.filterGlossy === undefined ? {} : { filterGlossy: options.filterGlossy }),
@@ -212,6 +219,7 @@ export function buildFlattenedJobNativeInput(scene, camera, options, pack, resol
     ...(options.textureMips === undefined ? {} : { textureMips: options.textureMips }),
     ...(options.texturePoolMaxBytes === undefined ? {} : { texturePoolMaxBytes: options.texturePoolMaxBytes }),
     ...(cameraBackground === undefined || cameraBackground === null ? {} : { cameraBackground }),
+    ...(lampLightMasks === undefined || lampLightMasks === null ? {} : { lampLightMasks }),
   };
   return upgradeNativeInputV1ToV2(buildNativeV1Tables(scene, camera, options, withVirtualAtlas(pack)), upgradeOptions, carriedFields, scene.partRayVisibility ?? null);
 }

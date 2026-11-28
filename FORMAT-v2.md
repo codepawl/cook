@@ -135,6 +135,8 @@ Both 3×4 affine transforms are stored as three row vectors `row0..row2`: transf
 | `140` | `4` | `4` | `f32` | `shadow_terminator_offset` | Reserved, must be 0: the kernel does not read it and the packer rejects a nonzero `shadowTerminatorOffset` |
 | `144` | `16` | `16` | `vec4<f32>` | `object_color` | Cycles Object Info linear RGBA colour |
 
+When any instance has a non-zero lamp shadow-pass mask (an emissive mesh enclosing a point light, or an explicit `lampLightMasks` entry), a second run of `instance_count` `InstanceRecord` entries follows the primary records (`instances` grows from `instance_count * 160` to `2 * instance_count * 160` bytes; `instance_count` still counts the first run only). In record `instance_count + instanceIndex`, `light_group_mask_lo` and `light_group_mask_hi` carry the 64-bit mask of point lights whose shadow rays pass through that instance; all other instances and scenes without lamp masks keep the single-run table unchanged.
+
 ---
 
 ## 3. Object-Space Mesh Triangles — `TriangleRecord` (`@binding(3)`)
@@ -305,7 +307,7 @@ Convention: `direction` is always the **unit emission direction pointing from th
 | `0` | `12` | `16` | `vec3<f32>` | `position` | World-space centre (`point`, `spot`, `area_rect`, `area_disk`; unused for `sun`) |
 | `12` | `4` | `4` | `u32` | `light_type` | `0=point`, `1=spot`, `2=area_rect`, `3=area_disk`, `4=sun` |
 | `16` | `12` | `16` | `vec3<f32>` | `radiance` | Emitted linear RGB radiance (`W/(sr·m²)` for finite-area/sun, intensity `W/sr` when `radius == 0`) |
-| `28` | `4` | `4` | `u32` | `flags` | Bitmask: `1=CAST_SHADOW`, `2=MULTIPLE_IMPORTANCE`, `4=CAMERA_VISIBLE`, `8=PORTAL`, `16=NORMALIZE`, `32=SOFT_FALLOFF` (a point or spot light with a radius is an oriented disk facing the shading point, as Blender's `use_soft_falloff`; clear: the sphere); bits `8..15`: the light's own bounce limit as `limit + 1` (Cycles `max_bounces` of the light), `0` for none; a v1 input carries the code in the fourth float of the sun direction and in the last float of the last texel of every other light. A limited light adds direct light, and is hit by a bounced ray, only at path vertices `0..limit`; the scene limit still applies on top |
+| `28` | `4` | `4` | `u32` | `flags` | Bitmask: `1=CAST_SHADOW`, `2=MULTIPLE_IMPORTANCE`, `4=CAMERA_VISIBLE`, `8=PORTAL`, `16=NORMALIZE`, `32=SOFT_FALLOFF` (a point or spot light with a radius is an oriented disk facing the shading point, as Blender's `use_soft_falloff`; clear: the sphere); bits `8..15`: the light's own bounce limit as `limit + 1` (Cycles `max_bounces` of the light), `0` for none; a v1 input carries the code in the fourth float of the sun direction and in the last float of the last texel of every other light. A limited light adds direct light, and is hit by a bounced ray, only at path vertices `0..limit`; the scene limit still applies on top; bits `16..22`: for a `point` light, `lamp_bit + 1` (`1..64` -> bit `0..63` in the instance lamp-pass mask, `0` = none) |
 | `32` | `12` | `16` | `vec3<f32>` | `direction` | Unit world-space emission direction |
 | `44` | `4` | `4` | `f32` | `radius` | Sphere radius in metres for `point` / `spot` (`0.0` = delta emitter) |
 | `48` | `12` | `16` | `vec3<f32>` | `axis_u` | Unit tangent axis U for area / IES orientation |

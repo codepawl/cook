@@ -339,6 +339,7 @@ pub(crate) struct SceneSpecialization {
     max_closure_candidates: u32,
     has_finite_lights: bool,
     has_light_linking: bool,
+    has_lamp_shadow_pass: bool,
     has_emissive_triangles: bool,
     has_analytic_lights: bool,
     light_tree_node_count: u32,
@@ -524,6 +525,14 @@ pub(crate) fn scan_scene_specialization(input: &NativeTraceInputV2) -> SceneSpec
         }
     }
 
+    let has_lamp_shadow_pass = instance_count > 0
+        && instances.len() >= 2 * instance_count * INSTANCE_RECORD_STRIDE
+        && (0..instance_count).any(|instance_index| {
+            let ext_base = (instance_count + instance_index) * INSTANCE_RECORD_STRIDE;
+            read_u32_le(instances, ext_base + INSTANCE_LIGHT_GROUP_MASK_LO_BYTE) != 0
+                || read_u32_le(instances, ext_base + INSTANCE_LIGHT_GROUP_MASK_HI_BYTE) != 0
+        });
+
     SceneSpecialization {
         has_alpha_mask,
         has_transparent,
@@ -542,6 +551,7 @@ pub(crate) fn scan_scene_specialization(input: &NativeTraceInputV2) -> SceneSpec
         max_closure_candidates,
         has_finite_lights,
         has_light_linking,
+        has_lamp_shadow_pass,
         has_emissive_triangles,
         has_analytic_lights,
         light_tree_node_count: input.light_tree_node_count,
@@ -579,6 +589,7 @@ pub(crate) fn specialize_kernel_source(source: &str, scene: &SceneSpecialization
         max_closure_candidates,
         has_finite_lights,
         has_light_linking,
+        has_lamp_shadow_pass,
         has_emissive_triangles,
         has_analytic_lights,
         ..
@@ -636,6 +647,9 @@ pub(crate) fn specialize_kernel_source(source: &str, scene: &SceneSpecialization
     specialize!(FINITE_LIGHTS, has_finite_lights);
     specialize!(ENV_IMPORTANCE, has_env_importance);
     specialize!(LIGHT_LINKING, has_light_linking);
+    if has_lamp_shadow_pass {
+        result = result.replace("const SCENE_HAS_LAMP_SHADOW_PASS: bool = false;", "const SCENE_HAS_LAMP_SHADOW_PASS: bool = true;");
+    }
     specialize!(LIGHT_TREE, has_light_tree);
     if max_closure_lobes != DEFAULT_CLOSURE_LOBES {
         result = result.replace(
