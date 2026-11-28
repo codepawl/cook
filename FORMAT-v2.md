@@ -129,13 +129,13 @@ Both 3×4 affine transforms are stored as three row vectors `row0..row2`: transf
 | `116` | `4` | `4` | `u32` | `visibility_flags` | Bitmask: `1=CAMERA`, `2=DIFFUSE`, `4=GLOSSY`, `8=TRANSMISSION`, `16=SHADOW`, `32=VOLUME_SCATTER`, `64=NEGATIVE_SCALE` (`det(M) < 0`) |
 | `120` | `4` | `4` | `u32` | `light_group_mask_lo` | Low 32 bits of 64-bit receiver light-linking mask (default `0xFFFFFFFF`) |
 | `124` | `4` | `4` | `u32` | `light_group_mask_hi` | High 32 bits of 64-bit receiver light-linking mask (default `0xFFFFFFFF`) |
-
-When any instance has a non-zero lamp shadow-pass mask (an emissive mesh enclosing a point light, or an explicit `lampLightMasks` entry), a second run of `instance_count` `InstanceRecord` entries follows the primary records (`instances` grows from `instance_count * 160` to `2 * instance_count * 160` bytes; `instance_count` still counts the first run only). In record `instance_count + instanceIndex`, `light_group_mask_lo` and `light_group_mask_hi` carry the 64-bit mask of point lights whose shadow rays pass through that instance; all other instances and scenes without lamp masks keep the single-run table unchanged.
 | `128` | `4` | `4` | `u32` | `emissive_base_offset` | Base index in `emissive_triangles` for this instance, or `0xFFFFFFFF` if non-emissive |
 | `132` | `4` | `4` | `u32` | `object_id` | Cycles Object Info `Object Index` |
 | `136` | `4` | `4` | `f32` | `object_random` | Deterministic `[0, 1)` per-instance Object Info `Random` hash |
 | `140` | `4` | `4` | `f32` | `shadow_terminator_offset` | Reserved, must be 0: the kernel does not read it and the packer rejects a nonzero `shadowTerminatorOffset` |
 | `144` | `16` | `16` | `vec4<f32>` | `object_color` | Cycles Object Info linear RGBA colour |
+
+When any instance has a non-zero lamp shadow-pass mask (an emissive mesh enclosing a point light, or an explicit `lampLightMasks` entry), a second run of `instance_count` `InstanceRecord` entries follows the primary records (`instances` grows from `instance_count * 160` to `2 * instance_count * 160` bytes; `instance_count` still counts the first run only). In record `instance_count + instanceIndex`, `light_group_mask_lo` and `light_group_mask_hi` carry the 64-bit mask of point lights whose shadow rays pass through that instance; all other instances and scenes without lamp masks keep the single-run table unchanged.
 
 ---
 
