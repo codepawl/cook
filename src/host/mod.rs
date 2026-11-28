@@ -5,6 +5,7 @@ pub(crate) mod dispatch;
 pub(crate) mod device;
 pub(crate) mod disk_pipeline_cache;
 pub(crate) mod film;
+pub(crate) mod js_buffer;
 pub(crate) mod oidn;
 pub(crate) mod cycles_session;
 pub(crate) mod session;

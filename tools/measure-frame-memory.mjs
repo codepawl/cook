@@ -1,7 +1,7 @@
 // Measures how much RSS a render loop and an OIDN denoise loop gain per call, after gc(), for three ways of waiting between calls.
 //   node --expose-gc tools/measure-frame-memory.mjs <oidn-library> <sync|micro|macro> [calls]
 // Needs the built addon (COOK_ADDON_PATH or build/render-native.node), a Vulkan adapter with ray queries and the OIDN shared library.
-// `sync` never yields, `micro` awaits a resolved promise, `macro` awaits setImmediate. Issue #34: only `macro` stays flat.
+// `sync` never yields, `micro` awaits a resolved promise, `macro` awaits setImmediate. Issue #34: all three stay flat when outputs use V8-owned ArrayBuffers.
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
