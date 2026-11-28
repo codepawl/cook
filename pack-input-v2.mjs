@@ -1278,7 +1278,7 @@ function packInstancesBufferWithLampMasks(instanceItems) {
       extU32[31] = (instanceItems[index].lampLightMaskHi ?? 0) >>> 0;
     }
   }
-  return buffer;
+  return { instances: buffer, hasLampMasks };
 }
 
 function collectActiveLampPointLights(lightsSection = {}) {
@@ -1490,7 +1490,7 @@ function buildPortalEntry(area, width, height) {
   };
 }
 
-function buildAnalyticLightEntries(lightsSection = {}) {
+function buildAnalyticLightEntries(lightsSection = {}, includeLampBits = false) {
   const records = [];
 
   if (lightsSection.sun) {
@@ -1576,7 +1576,7 @@ function buildAnalyticLightEntries(lightsSection = {}) {
       ? point.bit
       : (pointLampIndex < 64 ? pointLampIndex : -1);
     pointLampIndex += 1;
-    if (lampBit >= 0) {
+    if (includeLampBits && lampBit >= 0) {
       flags |= ((lampBit + 1) << LIGHT_LAMP_BIT_SHIFT);
     }
     const masks = lightBitMaskWords(point.bit, point.lightGroupMaskLo, point.lightGroupMaskHi);
@@ -3386,7 +3386,7 @@ function packInstancedGeometry(instancesInput, rawMaterials, textureCollector, r
       const resolvedMatForCheck = materialOverride !== INVALID_INDEX_V2 ? materialRecords[materialOverride] : materialRecords[defaultMaterialIndex];
       const hasEmissive = resolvedMatForCheck?.hasEmission || meshSlot.ordered.some(item => materialRecords[item.materialIndex]?.hasEmission);
       if (hasEmissive) {
-        const bounds = computeTransformedPositionsBounds(geometry.positions, decomposed.objectToWorld);
+        const bounds = computeTransformedPositionsBounds(geometry.positions, inst.matrix ?? IDENTITY_MATRIX_4X4);
         const computed = lampMaskWordsForPointList(lampPointLights, bounds.minimum, bounds.maximum);
         lampMaskLo = computed.lo;
         lampMaskHi = computed.hi;
@@ -3419,10 +3419,11 @@ function packInstancedGeometry(instancesInput, rawMaterials, textureCollector, r
   for (let index = 0; index < allTriangles.length; index++) {
     writeTriangleRecordBytes(trianglesBuffer, index * STRUCT_STRIDES_V2.triangle, allTriangles[index]);
   }
-  const instancesBuffer = packInstancesBufferWithLampMasks(instanceItems);
+  const packedInstances = packInstancesBufferWithLampMasks(instanceItems);
 
   return {
-    instances: instancesBuffer,
+    instances: packedInstances.instances,
+    hasLampMasks: packedInstances.hasLampMasks,
     instanceCount: instanceItems.length,
     triangles: trianglesBuffer,
     triangleCount: allTriangles.length,
@@ -3560,10 +3561,11 @@ function packFlattenedTraceScene(scene, rawParts, textureCollector, lampPointLig
   for (let index = 0; index < allTriangles.length; index++) {
     writeTriangleRecordBytes(trianglesBuffer, index * STRUCT_STRIDES_V2.triangle, allTriangles[index]);
   }
-  const instancesBuffer = packInstancesBufferWithLampMasks(instanceItems);
+  const packedInstances = packInstancesBufferWithLampMasks(instanceItems);
 
   return {
-    instances: instancesBuffer,
+    instances: packedInstances.instances,
+    hasLampMasks: packedInstances.hasLampMasks,
     instanceCount: instanceItems.length,
     triangles: trianglesBuffer,
     triangleCount: allTriangles.length,
@@ -3615,7 +3617,7 @@ export function buildNativeInputV2(scene, camera, options = {}) {
     throw new RangeError(`The textures and the grid volumes need ${(packedTextures.textureTexels.length + packedGrids.words.length) * 4} bytes of texel pool, over its ${TEXTURE_POOL_MAX_BYTES} byte limit. Resample the grids or use smaller textures.`);
   }
   const packedEmissives = packEmissiveTriangleBuffer(packedGeometry.emissiveList);
-  const analyticEntries = buildAnalyticLightEntries(scene.lights);
+  const analyticEntries = buildAnalyticLightEntries(scene.lights, packedGeometry.hasLampMasks);
   const packedLights = packAnalyticLightsBuffer(analyticEntries);
   const packedLightTree = packLightTree(packedLights, packedEmissives);
   const cameraBackground = resolveCameraBackground(scene, options, 'buildNativeInputV2');
@@ -4025,7 +4027,8 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
   for (let triangleIndex = 0; triangleIndex < allTriangles.length; triangleIndex++) {
     writeTriangleRecordBytes(trianglesBuffer, triangleIndex * STRUCT_STRIDES_V2.triangle, allTriangles[triangleIndex]);
   }
-  const instancesBuffer = packInstancesBufferWithLampMasks(instanceItems);
+  const packedInstances = packInstancesBufferWithLampMasks(instanceItems);
+  const instancesBuffer = packedInstances.instances;
 
   const v1LightCount = Math.max(0, paramI32[39]);
   const hasSun = paramI32[41] > 0;
@@ -4126,7 +4129,7 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
 
   const packedTextures = textureCollector.finish();
   const packedEmissives = packEmissiveTriangleBuffer(emissiveList);
-  const analyticEntries = buildAnalyticLightEntries(reconstructedLights);
+  const analyticEntries = buildAnalyticLightEntries(reconstructedLights, packedInstances.hasLampMasks);
   const packedLights = packAnalyticLightsBuffer(analyticEntries);
   const packedLightTree = packLightTree(packedLights, packedEmissives);
   const packedEnvironment = packEnvironmentTexelsV2(reconstructedEnv, options);
