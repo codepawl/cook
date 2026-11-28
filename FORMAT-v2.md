@@ -74,7 +74,7 @@ Total size: **336 bytes** (`21 × 16 B`), alignment: **16 bytes**.
 | `192` | `4` | `4` | `u32` | `env_width` | Equirectangular HDRI width (`0` = constant `env_color` only) |
 | `196` | `4` | `4` | `u32` | `env_height` | Equirectangular HDRI height |
 | `200` | `4` | `4` | `u32` | `env_cdf_offset` | `vec4<f32>` index in `environment_texels` where CDF tables start |
-| `204` | `4` | `4` | `f32` | `env_rotation` | HDRI azimuth rotation in radians |
+| `204` | `4` | `4` | `f32` | `env_rotation` | HDRI azimuth rotation in radians (`map_x = cos(r)*x - sin(r)*z`, `map_z = sin(r)*x + cos(r)*z`; texel direction at `(col + 0.5)/w, (row + 0.5)/h` is `[sin(polar)*sin(azimuth), cos(polar), -sin(polar)*cos(azimuth)]` with `azimuth = (u - 0.5) * 2*pi` so `u = 0.5` is `-Z`) |
 | `208` | `12` | `16` | `vec3<f32>` | `env_color` | Background linear RGB radiance / HDRI multiplier |
 | `220` | `4` | `4` | `f32` | `env_total_weight` | Total integrated HDRI weight (`luminance * sin(theta) * d_omega`) |
 | `224` | `12` | `16` | `vec3<f32>` | `volume_bounds_min` | World AABB minimum of homogeneous fog volume |
