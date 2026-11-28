@@ -898,6 +898,16 @@ fn lgt_eval_camera_visible_radiance(direction: vec3<f32>) -> vec3<f32> {
   return lgt_eval_hdri_radiance(direction) * abs(scale);
 }
 
+// Flat background colour for `environment.world === false` (`cameraBackground`), packed right after the marginal and
+// conditional CDF rows (`env_cdf_offset + env_height + env_width * env_height`).
+fn lgt_eval_flat_camera_background() -> vec3<f32> {
+  let flat_index = kernel_params.env_cdf_offset + kernel_params.env_height + kernel_params.env_width * kernel_params.env_height;
+  if (flat_index < arrayLength(&environment_texels)) {
+    return environment_texels[flat_index].rgb;
+  }
+  return kernel_params.env_color;
+}
+
 fn lgt_environment_pdf(origin: vec3<f32>, direction: vec3<f32>) -> f32 {
   let width = kernel_params.env_width;
   let height = kernel_params.env_height;
@@ -1230,6 +1240,13 @@ fn lgt_eval_escaped_ray(
   receiver_hi: u32,
 ) -> vec3<f32> {
   var total = vec3<f32>(0.0);
+
+  if ((kernel_params.kernel_flags & KERNEL_FLAG_FLAT_CAMERA_BACKGROUND) != 0u && camera_visible_environment) {
+    if (is_transparent_background_ray) {
+      return total;
+    }
+    return lgt_eval_flat_camera_background();
+  }
 
   if (!is_transparent_background_ray) {
     var env_radiance: vec3<f32>;

@@ -69,6 +69,8 @@ export const KERNEL_FLAG_TEXTURE_MIPS = 2048;
 export const KERNEL_FLAG_SHADOW_RAY_PICK = 4096;
 /** Set by `caustics: "light-tracing"`: see `KERNEL_FLAG_CAUSTIC_LIGHT_TRACING` in abi.wgsl. */
 export const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING = 16384;
+/** Set when `cameraBackground` replaces camera-visible sky escapes while keeping the HDRI for lighting. */
+export const KERNEL_FLAG_FLAT_CAMERA_BACKGROUND = 32768;
 /** `caustics` values: "off" (default) or "light-tracing" (paths from the emitters through glass, connected to the camera). */
 export const VALID_CAUSTICS = Object.freeze(['off', 'light-tracing']);
 export const MAX_CAUSTIC_PHOTONS = 64;
@@ -1926,11 +1928,36 @@ function filterLuminanceLikeBilinearLookup(readRowLuminance, filteredOutput, wid
   }
 }
 
+function resolveCameraBackground(scene, options, callerName) {
+  const value = options?.cameraBackground !== undefined ? options.cameraBackground : scene?.cameraBackground;
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if ((!Array.isArray(value) && !ArrayBuffer.isView(value)) || value.length < 3) {
+    throw new RangeError(`${callerName}: \`cameraBackground\` must be a 3-element [r, g, b] linear colour.`);
+  }
+  const rgb = [Number(value[0]), Number(value[1]), Number(value[2])];
+  for (let channel = 0; channel < 3; channel++) {
+    if (!Number.isFinite(rgb[channel]) || rgb[channel] < 0) {
+      throw new RangeError(`${callerName}: \`cameraBackground\` channels must be finite numbers of 0 or more; got ${JSON.stringify(value)}.`);
+    }
+  }
+  return rgb;
+}
+
 export function packEnvironmentTexelsV2(environment, options = {}) {
+  const flatBackground = resolveCameraBackground(null, options, 'packEnvironmentTexelsV2');
   if (!environment || !(environment.width > 0 && environment.height > 0)) {
     const bg = options.backgroundColor ?? [0, 0, 0];
+    const texels = new Float32Array(4);
+    if (flatBackground) {
+      texels[0] = flatBackground[0];
+      texels[1] = flatBackground[1];
+      texels[2] = flatBackground[2];
+      texels[3] = 1.0;
+    }
     return {
-      environmentTexels: new Float32Array(4),
+      environmentTexels: texels,
       envWidth: 0,
       envHeight: 0,
       envCdfOffset: 0,
@@ -1938,6 +1965,7 @@ export function packEnvironmentTexelsV2(environment, options = {}) {
       envColor: [Number(bg[0]), Number(bg[1]), Number(bg[2])],
       envTotalWeight: 0,
       cameraEnvScale: 0,
+      hasFlatCameraBackground: Boolean(flatBackground),
     };
   }
 
@@ -1957,7 +1985,7 @@ export function packEnvironmentTexelsV2(environment, options = {}) {
   const channelLimit = Math.min(radianceLimit, LARGEST_FINITE_FLOAT32, 1e300 / weightScale / (width * height));
   const compensationFraction = resolveEnvCompensationFraction(options.envCompensation, 'buildNativeInputV2');
   const pixelCount = width * height;
-  const totalVec4 = 2 * pixelCount + height;
+  const totalVec4 = 2 * pixelCount + height + (flatBackground ? 1 : 0);
   const texels = new Float32Array(totalVec4 * 4);
   const rowTotals = new Float64Array(height);
   const pixelWeights = new Float64Array(pixelCount);
@@ -2029,6 +2057,13 @@ export function packEnvironmentTexelsV2(environment, options = {}) {
     writeEnvironmentGuide(texels, envCdfOffset + height + y * width, width);
   }
   writeEnvironmentGuide(texels, envCdfOffset, height);
+  if (flatBackground) {
+    const flatBase = (envCdfOffset + height + pixelCount) * 4;
+    texels[flatBase] = flatBackground[0];
+    texels[flatBase + 1] = flatBackground[1];
+    texels[flatBase + 2] = flatBackground[2];
+    texels[flatBase + 3] = 1.0;
+  }
 
   const envColor = options.envColor ?? [intensity, intensity, intensity];
   return {
@@ -2040,6 +2075,7 @@ export function packEnvironmentTexelsV2(environment, options = {}) {
     envColor: [Number(envColor[0]), Number(envColor[1]), Number(envColor[2])],
     envTotalWeight: totalWeight,
     cameraEnvScale: resolveCameraEnvScale(environment.cameraIntensity, intensity),
+    hasFlatCameraBackground: Boolean(flatBackground),
   };
 }
 
@@ -2292,6 +2328,7 @@ export function validatePackOptions(options, callerName, requireDimensionsAndSam
   validateTextureMipsOption(options.textureMips, 'textureMips', callerName);
   validateFilterOptions(options, callerName);
   validateSeedOption(options.seed, callerName);
+  resolveCameraBackground(null, options, callerName);
   requireFiniteNumberOption(options.exposure, 'exposure', callerName, value => value > 0, 'greater than 0');
   requireFiniteNumberOption(options.rayEpsilon, 'rayEpsilon', callerName, value => value > 0, 'greater than 0');
   requireFiniteNumberOption(options.noiseThreshold, 'noiseThreshold', callerName, value => value >= 0, '0 or more');
@@ -2729,6 +2766,9 @@ function packKernelParamsV2({
   const causticPhotons = options.caustics === 'light-tracing' ? (options.causticPhotons ?? DEFAULT_CAUSTIC_PHOTONS) : 0;
   if (causticPhotons > 0) {
     kernelFlags |= KERNEL_FLAG_CAUSTIC_LIGHT_TRACING;
+  }
+  if (packedEnvironment.hasFlatCameraBackground === true) {
+    kernelFlags |= KERNEL_FLAG_FLAT_CAMERA_BACKGROUND;
   }
 
   const maxBounces = Math.max(0, Math.round(Number(options.bounces ?? options.maxBounces ?? 8)));
@@ -3417,7 +3457,11 @@ export function buildNativeInputV2(scene, camera, options = {}) {
   const analyticEntries = buildAnalyticLightEntries(scene.lights);
   const packedLights = packAnalyticLightsBuffer(analyticEntries);
   const packedLightTree = packLightTree(packedLights, packedEmissives);
-  const packedEnvironment = packEnvironmentTexelsV2(scene.environment, options);
+  const cameraBackground = resolveCameraBackground(scene, options, 'buildNativeInputV2');
+  const packedEnvironment = packEnvironmentTexelsV2(
+    scene.environment,
+    cameraBackground ? { ...options, cameraBackground } : options,
+  );
 
   const counts = {
     instanceCount: packedGeometry.instanceCount,
