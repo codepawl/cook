@@ -40,7 +40,6 @@ pub(crate) const KP_PORTAL_COUNT_BYTE: usize = 308; // u32[77]
 // ---- MaterialRecord byte offsets (256-byte stride, verified against pack-input-v2.mjs) ----
 const MAT_METALLIC_BYTE: usize = 12;           // f32[3]
 const MAT_ROUGHNESS_BYTE: usize = 16;          // f32[4], the `dispersion` of an extension record
-const MAT_IOR_BYTE: usize = 20;                // f32[5], the `occlusion_strength` of an extension record
 const MAT_ANISOTROPY_BYTE: usize = 44;         // f32[11]
 const MAT_TRANSMISSION_WEIGHT_BYTE: usize = 52; // f32[13]
 const MAT_COAT_WEIGHT_BYTE: usize = 76;         // f32[19]
