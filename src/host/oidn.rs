@@ -14,6 +14,7 @@ use napi::Result;
 use napi_derive::napi;
 
 use crate::host::device::failure;
+use crate::host::js_buffer::OwnedFloat32Array;
 
 type Handle = *mut c_void;
 
@@ -175,7 +176,7 @@ pub struct OidnDenoiseCall {
 
 #[napi(object)]
 pub struct OidnDenoiseResult {
-    pub color: Float32Array,
+    pub color: OwnedFloat32Array,
     /// True when this call rebuilt the buffers and committed the filter (the first call, or a changed size or guide set).
     pub recommitted: bool,
     /// Buffer allocation, filter creation and commit; 0 when the committed filter was reused.
@@ -324,7 +325,7 @@ impl OidnDenoiser {
         self.check_device("read the result")?;
         let read_seconds = read_started.elapsed().as_secs_f64();
 
-        Ok(OidnDenoiseResult { color: Float32Array::new(denoised), recommitted, commit_seconds, write_seconds, execute_seconds, read_seconds })
+        Ok(OidnDenoiseResult { color: OwnedFloat32Array(denoised), recommitted, commit_seconds, write_seconds, execute_seconds, read_seconds })
     }
 
     /// Releases the filter, the buffers and the device now instead of when the object is collected.

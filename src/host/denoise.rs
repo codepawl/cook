@@ -138,10 +138,32 @@ fn fail_if_filter_failed(health: &DeviceHealth<'_>, device_was_lost: bool) -> Re
     Ok(())
 }
 
+/// Compiled compute pipelines for the a-trous filter, reused across frames on a session (#34).
+pub(crate) struct DenoisePipelines {
+    layout: wgpu::BindGroupLayout,
+    prepare: wgpu::ComputePipeline,
+    atrous: wgpu::ComputePipeline,
+    finish: wgpu::ComputePipeline,
+}
+
+impl DenoisePipelines {
+    pub(crate) fn compile(device: &wgpu::Device) -> Result<Self> {
+        let layout = denoise_layout(device);
+        Ok(Self {
+            prepare: compile_compute_pipeline(device, SHADER_SOURCE.to_string(), "prepare", &layout)?,
+            atrous: compile_compute_pipeline(device, SHADER_SOURCE.to_string(), "atrous", &layout)?,
+            finish: compile_compute_pipeline(device, SHADER_SOURCE.to_string(), "finish", &layout)?,
+            layout,
+        })
+    }
+}
+
 /// Filters the traced colour with the a-trous wavelet filter and returns linear RGBA with alpha 1.
 pub(crate) fn atrous_denoise(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
+    pipelines: &DenoisePipelines,
+    compile_seconds: f64,
     input: &DenoiseInput,
     health: &DeviceHealth<'_>,
 ) -> Result<DenoiseOutput> {
@@ -151,13 +173,6 @@ pub(crate) fn atrous_denoise(
     let _ = take_uncaptured_error(health.uncaptured_error);
     let pixel_count = input.width as u64 * input.height as u64;
 
-    let compile_started = Instant::now();
-    let layout = denoise_layout(device);
-    let prepare_pipeline = compile_compute_pipeline(device, SHADER_SOURCE.to_string(), "prepare", &layout)?;
-    let atrous_pipeline = compile_compute_pipeline(device, SHADER_SOURCE.to_string(), "atrous", &layout)?;
-    let finish_pipeline = compile_compute_pipeline(device, SHADER_SOURCE.to_string(), "finish", &layout)?;
-    let compile_seconds = compile_started.elapsed().as_secs_f64();
-
     let upload_started = Instant::now();
     let color = float_buffer(device, "a-trous color", input.rgba, wgpu::BufferUsages::COPY_SRC);
     let albedo = float_buffer(device, "a-trous albedo", input.albedo, wgpu::BufferUsages::empty());
@@ -166,27 +181,27 @@ pub(crate) fn atrous_denoise(
     let variance = float_buffer(device, "a-trous variance", input.variance, wgpu::BufferUsages::empty());
     let light_a = empty_light_buffer(device, "a-trous light a", pixel_count);
     let light_b = empty_light_buffer(device, "a-trous light b", pixel_count);
-    let bind_groups: Vec<wgpu::BindGroup> = PASS_STEPS
-        .iter()
-        .enumerate()
-        .map(|(pass_index, pass_step)| {
-            let parameters = parameter_buffer(device, input.width, input.height, *pass_step, (pass_index % 2) as u32);
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("a-trous pass"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: parameters.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: color.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: albedo.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: normal.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: depth.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: variance.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: light_a.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: light_b.as_entire_binding() },
-                ],
-            })
-        })
-        .collect();
+    let mut parameter_buffers = Vec::with_capacity(PASS_STEPS.len());
+    let mut bind_groups = Vec::with_capacity(PASS_STEPS.len());
+    for (pass_index, pass_step) in PASS_STEPS.iter().enumerate() {
+        let parameters = parameter_buffer(device, input.width, input.height, *pass_step, (pass_index % 2) as u32);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("a-trous pass"),
+            layout: &pipelines.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: parameters.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: color.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: albedo.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: normal.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: depth.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: variance.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: light_a.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: light_b.as_entire_binding() },
+            ],
+        });
+        parameter_buffers.push(parameters);
+        bind_groups.push(bind_group);
+    }
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     let upload_seconds = upload_started.elapsed().as_secs_f64();
 
@@ -200,7 +215,7 @@ pub(crate) fn atrous_denoise(
             label: None,
             timestamp_writes: None,
         });
-        pass.set_pipeline(&prepare_pipeline);
+        pass.set_pipeline(&pipelines.prepare);
         pass.set_bind_group(0, &bind_groups[0], &[]);
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
@@ -209,7 +224,7 @@ pub(crate) fn atrous_denoise(
             label: None,
             timestamp_writes: None,
         });
-        pass.set_pipeline(&atrous_pipeline);
+        pass.set_pipeline(&pipelines.atrous);
         pass.set_bind_group(0, bind_group, &[]);
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
@@ -218,18 +233,32 @@ pub(crate) fn atrous_denoise(
             label: None,
             timestamp_writes: None,
         });
-        pass.set_pipeline(&finish_pipeline);
+        pass.set_pipeline(&pipelines.finish);
         pass.set_bind_group(0, &bind_groups[0], &[]);
         pass.dispatch_workgroups(groups.0, groups.1, 1);
     }
     queue.submit(Some(encoder.finish()));
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
     let gpu_seconds = gpu_started.elapsed().as_secs_f64();
-    fail_if_filter_failed(health, device_was_lost)?;
 
-    let readback_started = Instant::now();
-    let rgba = read_accumulation(device, queue, &color, pixel_count * 16)?;
-    let readback_seconds = readback_started.elapsed().as_secs_f64();
+    let readback_result = fail_if_filter_failed(health, device_was_lost).and_then(|()| {
+        let readback_started = Instant::now();
+        let rgba = read_accumulation(device, queue, &color, pixel_count * 16)?;
+        Ok((rgba, readback_started.elapsed().as_secs_f64()))
+    });
+
+    for parameters in &parameter_buffers {
+        parameters.destroy();
+    }
+    color.destroy();
+    albedo.destroy();
+    normal.destroy();
+    depth.destroy();
+    variance.destroy();
+    light_a.destroy();
+    light_b.destroy();
+
+    let (rgba, readback_seconds) = readback_result?;
     Ok(DenoiseOutput {
         rgba,
         compile_seconds,

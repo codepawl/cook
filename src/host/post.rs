@@ -282,9 +282,14 @@ pub(crate) fn apply_post(
     dispatch_pass(&mut encoder, &pipelines.finish, &bind_group, image_workgroups(width, height));
     queue.submit(Some(encoder.finish()));
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    fail_if_post_failed(health, device_was_lost)?;
-
-    let display_image = read_display_bytes(device, queue, &display, display_bytes)?;
+    let status = fail_if_post_failed(health, device_was_lost);
+    let display_result = status.and_then(|()| read_display_bytes(device, queue, &display, display_bytes));
+    parameter_buffer.destroy();
+    film.destroy();
+    bloom_a.destroy();
+    bloom_b.destroy();
+    display.destroy();
+    let display_image = display_result?;
     Ok(PostOutput { display: display_image, seconds: started.elapsed().as_secs_f64() })
 }
 

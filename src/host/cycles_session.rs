@@ -22,6 +22,7 @@ use crate::host::cycles_update::{
     choose_film_use, plan_instance_update, FilmRequest, ProgressiveFilm, UpdatableTable, TRIANGLES_BUFFER_INDEX,
 };
 use crate::host::capacity::TEXEL_BYTES;
+use crate::host::denoise::DenoisePipelines;
 use crate::host::device::{check_buffer_sizes_fit, failure, run_in_error_scopes, storage_buffer};
 use crate::host::post::PostPipelines;
 use crate::host::film::{
@@ -264,6 +265,8 @@ pub(crate) struct CyclesSession {
     context: CyclesDeviceContext,
     /// The post stage's compiled passes, made by the first frame that asks for a `post`.
     post_pipelines: std::sync::OnceLock<PostPipelines>,
+    /// The a-trous denoiser's compiled passes, made by the first frame that asks for `"atrous"` (#34).
+    denoise_pipelines: std::sync::OnceLock<DenoisePipelines>,
     /// The kernel parameters the session was created with (or last updated to), the default for a frame that brings none.
     session_kernel_params: Vec<u8>,
     scene_specialization: SceneSpecialization,
@@ -408,6 +411,7 @@ impl CyclesSession {
         Ok(CyclesSession {
             context,
             post_pipelines: std::sync::OnceLock::new(),
+            denoise_pipelines: std::sync::OnceLock::new(),
             session_kernel_params: input.kernel_params.to_vec(),
             scene_specialization,
             retained: RetainedTables::of_input(input),
@@ -439,6 +443,17 @@ impl CyclesSession {
         }
         let compiled = PostPipelines::compile(&self.context.device)?;
         Ok(self.post_pipelines.get_or_init(|| compiled))
+    }
+
+    /// The compiled a-trous passes, compiled on first use and kept until the session is dropped.
+    pub(crate) fn denoise_pipelines(&self) -> Result<(&DenoisePipelines, f64)> {
+        if let Some(compiled) = self.denoise_pipelines.get() {
+            return Ok((compiled, 0.0));
+        }
+        let started = Instant::now();
+        let compiled = DenoisePipelines::compile(&self.context.device)?;
+        let compile_seconds = started.elapsed().as_secs_f64();
+        Ok((self.denoise_pipelines.get_or_init(|| compiled), compile_seconds))
     }
 
     /// Frees the scene, the acceleration structures, the pipeline and the film. A closed session refuses to render.

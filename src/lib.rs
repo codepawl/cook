@@ -11,8 +11,9 @@ use napi::bindgen_prelude::{Float32Array, Object, Uint32Array, Uint8Array};
 use napi::{Env, Result};
 use napi_derive::napi;
 
-use crate::host::denoise::{atrous_denoise, DenoiseInput, DeviceHealth};
+use crate::host::denoise::{atrous_denoise, DenoiseInput, DenoisePipelines, DeviceHealth};
 use crate::host::device::failure;
+use crate::host::js_buffer::{OwnedFloat32Array, OwnedUint8Array};
 use crate::host::post::{apply_post, PostSettings};
 use crate::host::film::{
     image_accumulation_bytes, image_workgroups, pad_texel_vectors, resolve_image, resolve_texels,
@@ -264,7 +265,7 @@ pub struct DenoiseAtrousOptions {
 
 #[napi(object)]
 pub struct DenoiseAtrousResult {
-    pub rgba: Float32Array,
+    pub rgba: OwnedFloat32Array,
     pub compile_seconds: f64,
     pub upload_seconds: f64,
     pub gpu_seconds: f64,
@@ -303,9 +304,9 @@ pub struct NativeTexelOptions {
 #[napi(object)]
 pub struct NativeTexelResult {
     /// The mean light that arrives at each texel, three floats per texel.
-    pub radiance: Float32Array,
+    pub radiance: OwnedFloat32Array,
     /// The share of first rays that left the scene, per texel.
-    pub escaped: Float32Array,
+    pub escaped: OwnedFloat32Array,
     pub adapter: String,
     pub backend: String,
     pub setup_seconds: f64,
@@ -318,11 +319,11 @@ pub struct NativeTexelResult {
 #[napi(object)]
 pub struct NativeTraceResult {
     /// Linear RGBA, averaged over the samples, row by row from the top.
-    pub rgba: Float32Array,
+    pub rgba: OwnedFloat32Array,
     /// The `rgba` image after the a-trous filter (biased: smoothed, not converged); present only when `denoise` was `"atrous"`.
-    pub denoised_rgba: Option<Float32Array>,
+    pub denoised_rgba: Option<OwnedFloat32Array>,
     /// With a `post` option: 8-bit sRGB RGBA, four bytes per pixel, made from `denoisedRgba` when present, else from `rgba`.
-    pub display: Option<Uint8Array>,
+    pub display: Option<OwnedUint8Array>,
     /// What the post stage took in seconds, excluding its pipeline compile: upload, the dispatches, readback of the 8-bit image.
     pub post_seconds: Option<f64>,
     /// What the filter took in seconds, excluding its one-time pipeline compile: upload, the seven dispatches, readback.
@@ -332,10 +333,10 @@ pub struct NativeTraceResult {
     pub denoise_compile_seconds: Option<f64>,
     /// First-hit albedo and normal (three floats per pixel, averaged over the samples; normalise the normal), the first-hit
     /// depth and the variance of each pixel's mean luminance: the features the wavelet and OIDN denoisers read.
-    pub albedo: Float32Array,
-    pub normal: Float32Array,
-    pub depth: Float32Array,
-    pub variance: Float32Array,
+    pub albedo: OwnedFloat32Array,
+    pub normal: OwnedFloat32Array,
+    pub depth: OwnedFloat32Array,
+    pub variance: OwnedFloat32Array,
     /// The mean number of samples a pixel drew: below the requested count when `noise_threshold` stopped converged pixels.
     pub average_samples: f64,
     /// The samples each dispatch drew, as given or as chosen automatically (Cycles kernel only; absent for the legacy kernel).
@@ -413,17 +414,17 @@ pub fn trace_scene(input: NativeTraceInput, options: NativeTraceOptions) -> Resu
         let (sums, traced_seconds) = trace_samples(&prepared, options.samples, groups, accumulation_bytes, options.max_seconds)?;
         let resolved = resolve_image(&sums, pixel_count);
         Ok(NativeTraceResult {
-            rgba: Float32Array::new(resolved.rgba),
+            rgba: OwnedFloat32Array(resolved.rgba),
             denoised_rgba: None,
             display: None,
             post_seconds: None,
             denoise_seconds: None,
             denoise_gpu_seconds: None,
             denoise_compile_seconds: None,
-            albedo: Float32Array::new(resolved.albedo),
-            normal: Float32Array::new(resolved.normal),
-            depth: Float32Array::new(resolved.depth),
-            variance: Float32Array::new(resolved.variance),
+            albedo: OwnedFloat32Array(resolved.albedo),
+            normal: OwnedFloat32Array(resolved.normal),
+            depth: OwnedFloat32Array(resolved.depth),
+            variance: OwnedFloat32Array(resolved.variance),
             average_samples: resolved.average_samples,
             samples_per_dispatch: None,
             longest_dispatch_seconds: None,
@@ -543,9 +544,12 @@ fn session_render_result(
     let resolved = resolve_image(&render.trace.sums, pixel_count);
     let context = session.device_context();
     let filtered = if use_atrous_filter {
+        let (pipelines, compile_seconds) = session.denoise_pipelines()?;
         Some(atrous_denoise(
             &context.device,
             &context.queue,
+            pipelines,
+            compile_seconds,
             &DenoiseInput {
                 width,
                 height,
@@ -589,17 +593,17 @@ fn session_render_result(
     let denoise_gpu_seconds = filtered.as_ref().map(|output| output.gpu_seconds);
     let denoise_compile_seconds = filtered.as_ref().map(|output| output.compile_seconds);
     let trace = NativeTraceResult {
-        rgba: Float32Array::new(resolved.rgba),
-        denoised_rgba: filtered.map(|output| Float32Array::new(output.rgba)),
-        display: post_output.map(|output| Uint8Array::new(output.display)),
+        rgba: OwnedFloat32Array(resolved.rgba),
+        denoised_rgba: filtered.map(|output| OwnedFloat32Array(output.rgba)),
+        display: post_output.map(|output| OwnedUint8Array(output.display)),
         post_seconds,
         denoise_seconds,
         denoise_gpu_seconds,
         denoise_compile_seconds,
-        albedo: Float32Array::new(resolved.albedo),
-        normal: Float32Array::new(resolved.normal),
-        depth: Float32Array::new(resolved.depth),
-        variance: Float32Array::new(resolved.variance),
+        albedo: OwnedFloat32Array(resolved.albedo),
+        normal: OwnedFloat32Array(resolved.normal),
+        depth: OwnedFloat32Array(resolved.depth),
+        variance: OwnedFloat32Array(resolved.variance),
         average_samples: resolved.average_samples,
         samples_per_dispatch: (render.trace.largest_batch > 0).then_some(render.trace.largest_batch),
         longest_dispatch_seconds: render.trace.longest_dispatch_seconds,
@@ -770,9 +774,14 @@ impl NativeCyclesSession {
 pub fn denoise_atrous(options: DenoiseAtrousOptions) -> Result<DenoiseAtrousResult> {
     guard_panics("denoise_atrous", || {
         let context = get_cycles_device_context()?;
+        let compile_started = std::time::Instant::now();
+        let pipelines = DenoisePipelines::compile(&context.device)?;
+        let compile_seconds = compile_started.elapsed().as_secs_f64();
         let output = atrous_denoise(
             &context.device,
             &context.queue,
+            &pipelines,
+            compile_seconds,
             &DenoiseInput {
                 width: options.width,
                 height: options.height,
@@ -789,7 +798,7 @@ pub fn denoise_atrous(options: DenoiseAtrousOptions) -> Result<DenoiseAtrousResu
             },
         )?;
         Ok(DenoiseAtrousResult {
-            rgba: Float32Array::new(output.rgba),
+            rgba: OwnedFloat32Array(output.rgba),
             compile_seconds: output.compile_seconds,
             upload_seconds: output.upload_seconds,
             gpu_seconds: output.gpu_seconds,
@@ -800,14 +809,14 @@ pub fn denoise_atrous(options: DenoiseAtrousOptions) -> Result<DenoiseAtrousResu
 
 /// Dispatches `"test_lobe_samples"` on the assembled Cycles WGSL shader and returns all 4 raw `film_accumulation` planes.
 #[napi]
-pub fn probe_cycles_lobe(options: ProbeCyclesLobeOptions) -> Result<Float32Array> {
+pub fn probe_cycles_lobe(options: ProbeCyclesLobeOptions) -> Result<OwnedFloat32Array> {
     guard_panics("probe_cycles_lobe", || {
         let source = cycles::assemble_cycles_kernel_entry(
             "test_lobe_samples",
             options.bootstrap_kernel.unwrap_or(false),
         )?;
         let raw_planes = run_cycles_lobe_probe(&options, source)?;
-        Ok(Float32Array::new(raw_planes))
+        Ok(OwnedFloat32Array(raw_planes))
     })
 }
 
@@ -839,8 +848,8 @@ pub fn trace_texels(input: NativeTraceInput, texels: NativeTexels, options: Nati
         let (sums, traced_seconds) = trace_samples(&prepared, options.samples, groups, accumulation_bytes, options.max_seconds)?;
         let resolved = resolve_texels(&sums, count, options.samples);
         Ok(NativeTexelResult {
-            radiance: Float32Array::new(resolved.radiance),
-            escaped: Float32Array::new(resolved.escaped),
+            radiance: OwnedFloat32Array(resolved.radiance),
+            escaped: OwnedFloat32Array(resolved.escaped),
             adapter: prepared.adapter_name,
             backend: prepared.backend_name,
             setup_seconds: prepared.setup_seconds,
