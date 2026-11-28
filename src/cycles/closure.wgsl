@@ -109,13 +109,19 @@ fn texture_decode_filtered(color: vec4<f32>, format: u32) -> vec4<f32> {
 
 // The descriptor of one mip level. Level 0 is the texture as the descriptor holds it; each level after it is stored right after
 // the one before it, half as wide and as high (never less than one texel), with the same number of words per texel.
-fn texture_level_descriptor(desc: TextureDescriptor, level: u32, format: u32) -> TextureDescriptor {
+fn texture_next_level_descriptor(level_desc: TextureDescriptor, format: u32) -> TextureDescriptor {
   let words_per_texel = select(1u, 4u, format == 2u);
+  var next_desc = level_desc;
+  next_desc.data_offset = level_desc.data_offset + level_desc.width * level_desc.height * words_per_texel;
+  next_desc.width = max(level_desc.width >> 1u, 1u);
+  next_desc.height = max(level_desc.height >> 1u, 1u);
+  return next_desc;
+}
+
+fn texture_level_descriptor(desc: TextureDescriptor, level: u32, format: u32) -> TextureDescriptor {
   var level_desc = desc;
   for (var skipped = 0u; skipped < level; skipped = skipped + 1u) {
-    level_desc.data_offset = level_desc.data_offset + level_desc.width * level_desc.height * words_per_texel;
-    level_desc.width = max(level_desc.width >> 1u, 1u);
-    level_desc.height = max(level_desc.height >> 1u, 1u);
+    level_desc = texture_next_level_descriptor(level_desc, format);
   }
   return level_desc;
 }
@@ -125,7 +131,7 @@ fn texture_level_descriptor(desc: TextureDescriptor, level: u32, format: u32) ->
 // stored values are blended after the decode of each tap: a blend of two stored sRGB values decodes darker than the light they
 // hold, and nearly every read of a minified map is such a blend.
 fn texture_filter_level(
-  desc: TextureDescriptor,
+  level_desc: TextureDescriptor,
   level: u32,
   format: u32,
   wrap_u: u32,
@@ -133,7 +139,6 @@ fn texture_filter_level(
   u_wrapped: f32,
   v_wrapped: f32,
 ) -> vec4<f32> {
-  let level_desc = texture_level_descriptor(desc, level, format);
   let level_width = i32(level_desc.width);
   let level_height = i32(level_desc.height);
   let level_fx = u_wrapped * f32(level_width) - 0.5;
@@ -161,7 +166,8 @@ fn texture_filter_level(
 }
 
 // Trilinear read for a footprint larger than a texel: the two levels around `level_of_detail` are each filtered and decoded
-// (see texture_filter_level) and blended in linear light.
+// (see texture_filter_level) and blended in linear light. Both levels go through one call inside a loop, so the level filter
+// is compiled once for every texture read of the kernel instead of twice (#1171).
 fn texture_filter_trilinear(
   desc: TextureDescriptor,
   mip_count: u32,
@@ -176,12 +182,26 @@ fn texture_filter_trilinear(
   let lower_level = u32(floor(clamped_detail));
   let upper_level = min(lower_level + 1u, mip_count - 1u);
   let blend = clamped_detail - f32(lower_level);
-  let lower = texture_filter_level(desc, lower_level, format, wrap_u, wrap_v, u_wrapped, v_wrapped);
-  if (upper_level == lower_level) {
-    return lower;
+  var level_desc = texture_level_descriptor(desc, lower_level, format);
+  var blended = vec4<f32>(0.0);
+  var lower = vec4<f32>(0.0);
+  for (var tap = 0u; tap < 2u; tap = tap + 1u) {
+    if (tap == 1u) {
+      level_desc = texture_next_level_descriptor(level_desc, format);
+    }
+    let level = select(lower_level, upper_level, tap == 1u);
+    let filtered = texture_filter_level(level_desc, level, format, wrap_u, wrap_v, u_wrapped, v_wrapped);
+    if (tap == 0u) {
+      lower = filtered;
+      blended = filtered;
+      if (upper_level == lower_level) {
+        break;
+      }
+    } else {
+      blended = mix(lower, filtered, blend);
+    }
   }
-  let upper = texture_filter_level(desc, upper_level, format, wrap_u, wrap_v, u_wrapped, v_wrapped);
-  return mix(lower, upper, blend);
+  return blended;
 }
 
 // The one texture sampler of the kernel: shading (closure_sample_texture), bump, and the alpha tests of the integrator all
@@ -650,15 +670,22 @@ fn closure_build(point: ptr<function, ShadingPoint>, wo: vec3<f32>, wavelength_u
     emission_color = max(emission_color * closure_sample_texture(mat.emission_tex, point).rgb, vec3<f32>(0.0));
   }
 
+  var map_t = frame_t;
+  var map_b = frame_b;
+  if (dot((*point).normal_map_tangent, (*point).normal_map_tangent) > 0.0) {
+    map_t = (*point).normal_map_tangent;
+    map_b = (*point).normal_map_bitangent;
+  }
+
   var shading_n = smooth_normal;
   if (SCENE_HAS_NORMAL_MAP) {
-    shading_n = closure_apply_normal_map(mat.normal_tex, mat.normal_scale, point, smooth_normal, frame_t, frame_b);
+    shading_n = closure_apply_normal_map(mat.normal_tex, mat.normal_scale, point, smooth_normal, map_t, map_b);
     shading_n = closure_apply_bump_map(mat.bump_tex, mat.bump_distance, point, shading_n, frame_t, frame_b);
   }
 
   var raw_coat_n = bsdf_mf_safe_normalize_fallback((*point).coat_normal, shading_n);
   if (SCENE_HAS_NORMAL_MAP) {
-    raw_coat_n = closure_apply_normal_map(mat.coat_normal_tex, mat.coat_normal_scale, point, raw_coat_n, frame_t, frame_b);
+    raw_coat_n = closure_apply_normal_map(mat.coat_normal_tex, mat.coat_normal_scale, point, raw_coat_n, map_t, map_b);
   }
 
   let preserve_energy = (mat.flags & MATERIAL_FLAG_MULTISCATTER_GGX) != 0u;
@@ -967,14 +994,36 @@ fn closure_eval_single_lobe(lobe: ptr<function, Lobe>, wi: vec3<f32>, wo: vec3<f
   return BsdfMfEval(vec3<f32>(0.0), 0.0);
 }
 
-// Cycles bump_shadowing_term: a direction below the smooth surface but above a bump-perturbed lobe normal gets no light.
-// Returns false when the lobe must be zeroed. A lobe whose normal equals the smooth normal is never affected.
-fn closure_passes_bump_shadowing(lobe_normal: vec3<f32>, smooth_normal: vec3<f32>, wi: vec3<f32>) -> bool {
+// Cycles bump_shadowing_term (Blender's default bump map correction): a direction below the smooth surface but above a
+// bump-perturbed lobe normal gets no light, and a diffuse lobe is softened towards the smooth terminator by the GGX
+// shadowing term of the bump's tilt, so a tilted normal does not light the part of a curved surface that faces away from
+// the light. Returns the factor for the lobe's value (the pdf is left alone, as Cycles does).
+// A lobe whose normal equals the smooth normal is never affected.
+fn closure_bump_shadowing_weight(lobe_type: u32, lobe_normal: vec3<f32>, smooth_normal: vec3<f32>, wi: vec3<f32>) -> f32 {
   if (all(lobe_normal == smooth_normal)) {
-    return true;
+    return 1.0;
   }
-  let product = dot(smooth_normal, wi) * dot(smooth_normal, lobe_normal) * dot(lobe_normal, wi);
-  return product >= 0.0;
+  let cos_smooth_wi = dot(smooth_normal, wi);
+  let cos_smooth_lobe = dot(smooth_normal, lobe_normal);
+  let product = cos_smooth_wi * cos_smooth_lobe * dot(lobe_normal, wi);
+  if (product < 0.0) {
+    return 0.0;
+  }
+  let is_diffuse = lobe_type == LOBE_DIFFUSE || lobe_type == LOBE_DIFFUSE_TRANSMISSION;
+  if (!is_diffuse) {
+    return 1.0;
+  }
+  let cos_incoming = abs(cos_smooth_wi);
+  let cos_deviation = abs(cos_smooth_lobe);
+  if (cos_deviation >= 1.0 || cos_incoming >= 1.0) {
+    return 1.0;
+  }
+  if (cos_incoming < 1.0e-6) {
+    return 0.0;
+  }
+  let tan2_deviation = 1.0 / (cos_deviation * cos_deviation) - 1.0;
+  let bump_alpha2 = clamp(0.125 * tan2_deviation, 0.0, 1.0);
+  return bsdf_mf_g1(bump_alpha2, cos_incoming);
 }
 
 fn closure_eval(closure: ptr<function, Closure>, wi: vec3<f32>, wo: vec3<f32>) -> ClosureEval {
@@ -989,12 +1038,16 @@ fn closure_eval(closure: ptr<function, Closure>, wi: vec3<f32>, wo: vec3<f32>) -
     if (lobe_copy.sample_weight <= 0.0 || lobe_copy.lobe_type == LOBE_TRANSPARENT) {
       continue;
     }
-    if (SCENE_HAS_NORMAL_MAP && !closure_passes_bump_shadowing(lobe_copy.normal, (*closure).smooth_normal, wi)) {
-      continue;
+    var bump_shadowing = 1.0;
+    if (SCENE_HAS_NORMAL_MAP) {
+      bump_shadowing = closure_bump_shadowing_weight(lobe_copy.lobe_type, lobe_copy.normal, (*closure).smooth_normal, wi);
+      if (bump_shadowing <= 0.0) {
+        continue;
+      }
     }
     let lobe_prob = lobe_copy.sample_weight * inv_total_w;
     let ev = closure_eval_single_lobe(&lobe_copy, wi, wo);
-    total_value = total_value + ev.value;
+    total_value = total_value + ev.value * bump_shadowing;
     total_pdf = total_pdf + lobe_prob * ev.pdf;
   }
   return ClosureEval(total_value, total_pdf);
@@ -1161,6 +1214,8 @@ fn test_lobe_samples(@builtin(global_invocation_id) gid: vec3<u32>) {
   point.object_random = 0.0;
   point.light_group_mask_lo = 0xFFFFFFFFu;
   point.vertex_color = vec3<f32>(1.0);
+  point.normal_map_tangent = vec3<f32>(0.0);
+  point.normal_map_bitangent = vec3<f32>(0.0);
   point.light_group_mask_hi = 0xFFFFFFFFu;
 
   let wo = bsdf_mf_safe_normalize_fallback(kernel_params.camera_forward, vec3<f32>(0.0, 0.0, 1.0));

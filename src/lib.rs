@@ -55,12 +55,18 @@ pub struct AddonBuildInfo {
     pub version: String,
     /// `PACK_REVISION` of pack-input-v2.mjs when the addon was built: the kernel's input layout revision.
     pub pack_revision: u32,
+    /// Size in bytes of the KernelParamsV2 block the kernel reads; the JS package must write blocks of the same size.
+    pub kernel_params_bytes: u32,
 }
 
 /// What this addon was built from. Addons built before this export existed lack it; index.mjs treats that as unknown.
 #[napi]
 pub fn addon_build_info() -> AddonBuildInfo {
-    AddonBuildInfo { version: ADDON_VERSION.to_string(), pack_revision: ADDON_PACK_REVISION }
+    AddonBuildInfo {
+        version: ADDON_VERSION.to_string(),
+        pack_revision: ADDON_PACK_REVISION,
+        kernel_params_bytes: crate::host::session::KERNEL_PARAMS_V2_BYTES as u32,
+    }
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -345,7 +351,12 @@ pub struct NativeTraceResult {
     pub backend: String,
     /// "EXPERIMENTAL_RAY_QUERY" when the device the trace ran on was opened with ray queries (the tracer needs them).
     pub features: String,
+    /// What the on-disk pipeline cache did when the device opened: "warm" (a file from an earlier process was loaded, so a
+    /// kernel variant it holds skips the compile), "cold" (enabled, nothing stored yet), "off" (`COOK_PIPELINE_CACHE=off`
+    /// or no per-user folder) or "unsupported" (the adapter has no pipeline caches). `compileSeconds` is what the compile cost.
+    pub pipeline_cache: String,
     pub setup_seconds: f64,
+    /// What this call spent compiling the kernel pipeline, apart from `tracedSeconds`. 0 when the session already held it.
     pub compile_seconds: f64,
     pub upload_seconds: f64,
     pub acceleration_build_seconds: f64,
@@ -422,6 +433,7 @@ pub fn trace_scene(input: NativeTraceInput, options: NativeTraceOptions) -> Resu
             adapter: prepared.adapter_name,
             backend: prepared.backend_name,
             features: prepared.features,
+            pipeline_cache: "off".to_string(),
             setup_seconds: prepared.setup_seconds,
             compile_seconds: prepared.compile_seconds,
             upload_seconds: prepared.upload_seconds,
@@ -468,6 +480,8 @@ pub struct NativeSessionResolveOptions {
 #[napi(object)]
 pub struct NativeSessionUpdateOptions {
     pub kernel_params: Uint8Array,
+    /// A new triangle table of any length: a geometry update (the meshes it holds are placed by `instances`).
+    pub triangles: Option<Uint8Array>,
     pub instances: Option<Uint8Array>,
     pub materials: Option<Uint8Array>,
     pub emissive_triangles: Option<Uint8Array>,
@@ -483,6 +497,8 @@ pub struct NativeSessionUpdateReport {
     pub uploaded_tables: Vec<String>,
     /// The TLAS was rebuilt over the kept BLAS because a transform or a ray visibility changed. The pinned wgpu has no refit.
     pub acceleration_rebuilt: bool,
+    /// How many meshes got a new BLAS because their triangles changed (a geometry update).
+    pub changed_meshes: u32,
     /// How many instance records differ from the old table.
     pub changed_instances: u32,
     /// The new tables change what the kernel text is specialized for, so the next render compiles a new pipeline.
@@ -593,6 +609,7 @@ fn session_render_result(
         adapter: context.adapter_name.clone(),
         backend: context.backend_name.clone(),
         features: context.features.clone(),
+        pipeline_cache: context.pipeline_cache.to_string(),
         setup_seconds: render.report.setup_seconds,
         compile_seconds: render.report.compile_seconds,
         upload_seconds: render.report.upload_seconds,
@@ -717,16 +734,21 @@ impl NativeCyclesSession {
         self.guard_session_call("resolve", |session| resolve_session_film(session, &options))
     }
 
-    /// Replaces the values of scene tables (materials, lights, emission, instance transforms) without rebuilding the
+    /// Replaces scene tables (materials, lights, emission, instance transforms, and with `triangles` the geometry) without rebuilding the
     /// pipeline or the BLAS. Clears the film.
     #[napi]
     pub fn update(&mut self, options: NativeSessionUpdateOptions) -> Result<NativeSessionUpdateReport> {
         self.guard_session_call("update", |session| {
-            let update = CyclesSceneUpdate { kernel_params: &options.kernel_params, tables: update_tables(&options) };
+            let update = CyclesSceneUpdate {
+                kernel_params: &options.kernel_params,
+                tables: update_tables(&options),
+                triangles: options.triangles.as_deref(),
+            };
             let report = session.update(&update)?;
             Ok(NativeSessionUpdateReport {
                 uploaded_tables: report.uploaded_tables.iter().map(|name| name.to_string()).collect(),
                 acceleration_rebuilt: report.acceleration_rebuilt,
+                changed_meshes: report.changed_meshes,
                 changed_instances: report.changed_instances,
                 kernel_respecialized: report.kernel_respecialized,
                 upload_seconds: report.upload_seconds,

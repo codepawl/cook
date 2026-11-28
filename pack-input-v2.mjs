@@ -1,6 +1,7 @@
 // Packs a Crucible trace scene (or upgrades a legacy v1 input) into the FORMAT-v2 binary tables read by the Cycles-parity
 // native kernel (`FORMAT-v2.md` and `src/cycles/abi.wgsl`). Pure typed arrays with zero Node-only imports.
 
+import { packGridVolumes, writeGridVolumeKernelParams } from './grid-volume-input.mjs';
 import { buildLightTree } from './light-tree-v2.mjs';
 import { THIN_LENS_FLOAT_INDEXES } from './pack-input.mjs';
 import {
@@ -67,13 +68,13 @@ export const KERNEL_FLAG_PATH_REGENERATION = 1024;
 export const KERNEL_FLAG_TEXTURE_MIPS = 2048;
 export const KERNEL_FLAG_SHADOW_RAY_PICK = 4096;
 /** Set by `caustics: "light-tracing"`: see `KERNEL_FLAG_CAUSTIC_LIGHT_TRACING` in abi.wgsl. */
-export const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING = 8192;
+export const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING = 16384;
 /** `caustics` values: "off" (default) or "light-tracing" (paths from the emitters through glass, connected to the camera). */
 export const VALID_CAUSTICS = Object.freeze(['off', 'light-tracing']);
 export const MAX_CAUSTIC_PHOTONS = 64;
 export const DEFAULT_CAUSTIC_PHOTONS = 1;
-/** Byte offset of `caustic_photons` inside a `KernelParamsV2` buffer (the first word after `aperture_ratio`). */
-export const KERNEL_PARAMS_V2_CAUSTIC_PHOTONS_BYTE_OFFSET = 324;
+/** Byte offset of `caustic_photons` inside a `KernelParamsV2` buffer (the word after `grid_table_offset`). */
+export const KERNEL_PARAMS_V2_CAUSTIC_PHOTONS_BYTE_OFFSET = 332;
 
 /** `flags` of a material extension record: the diffuse transmission colour multiplies the base colour. */
 const MATERIAL_EXTENSION_FLAG_TINTS_BASE_COLOR = 1;
@@ -100,6 +101,30 @@ const LIGHT_FLAG_CAMERA_VISIBLE = 4;
 const LIGHT_FLAG_PORTAL = 8;
 const LIGHT_FLAG_NORMALIZE = 16;
 const LIGHT_FLAG_SOFT_FALLOFF = 32;
+// Bits 8..15 of `LightRecord.flags` hold a light's own bounce limit as `limit + 1`; 0 means the scene limit alone (FORMAT-v2.md section 6).
+const LIGHT_BOUNCE_LIMIT_SHIFT = 8;
+const MAXIMUM_LIGHT_BOUNCE_LIMIT = 254;
+
+/** The limit of `light.maxBounces` plus one, or 0 for a light without one. The v1 packers store this code too (sun: `sunDirection.w`, other lights: the last float of their last texel). */
+export function lightBounceLimitCode(light, lightsField) {
+  if (light?.maxBounces === undefined) {
+    return 0;
+  }
+  const limit = light.maxBounces;
+  if (!Number.isInteger(limit) || limit < 0 || limit > MAXIMUM_LIGHT_BOUNCE_LIMIT) {
+    throw new RangeError(`lights.${lightsField}.maxBounces must be a whole number from 0 to ${MAXIMUM_LIGHT_BOUNCE_LIMIT}, got ${JSON.stringify(limit)}. Leave it out for no limit beyond the scene's bounces.`);
+  }
+  return limit + 1;
+}
+
+function lightBounceLimitFlags(light, lightsField) {
+  return lightBounceLimitCode(light, lightsField) << LIGHT_BOUNCE_LIMIT_SHIFT;
+}
+
+// The `maxBounces` a v1 input stored as a code, for the lights rebuilt from it.
+function reconstructedBounceLimit(code) {
+  return code > 0 ? { maxBounces: Math.round(code) - 1 } : {};
+}
 
 const MATERIAL_FLAG_MULTISCATTER_GGX = 1;
 const MATERIAL_FLAG_THIN_WALLED = 2;
@@ -1392,6 +1417,7 @@ function buildAnalyticLightEntries(lightsSection = {}) {
       if (sun.cameraVisible === true) {
         flags |= LIGHT_FLAG_CAMERA_VISIBLE;
       }
+      flags |= lightBounceLimitFlags(sun, 'sun');
       const masks = lightBitMaskWords(sun.bit, sun.lightGroupMaskLo, sun.lightGroupMaskHi);
       const weight = Math.max(1e-6, Math.PI * luminance(sunColor));
       records.push({
@@ -1440,6 +1466,7 @@ function buildAnalyticLightEntries(lightsSection = {}) {
     if (point.cameraVisible === true) {
       flags |= LIGHT_FLAG_CAMERA_VISIBLE;
     }
+    flags |= lightBounceLimitFlags(point, 'points[]');
     const masks = lightBitMaskWords(point.bit, point.lightGroupMaskLo, point.lightGroupMaskHi);
     const maxDistance = point.range > 0 ? Number(point.range) : 1e30;
     const weight = Math.max(1e-6, 4 * Math.PI * luminance(color) * intensity);
@@ -1504,6 +1531,7 @@ function buildAnalyticLightEntries(lightsSection = {}) {
     if (spot.cameraVisible === true) {
       flags |= LIGHT_FLAG_CAMERA_VISIBLE;
     }
+    flags |= lightBounceLimitFlags(spot, 'spots[]');
     const masks = lightBitMaskWords(spot.bit, spot.lightGroupMaskLo, spot.lightGroupMaskHi);
     const maxDistance = spot.range > 0 ? Number(spot.range) : 1e30;
     const coneSolidAngle = Math.max(1e-4, 2 * Math.PI * Math.max(0, 1 - cosHalfAngle));
@@ -1582,6 +1610,7 @@ function buildAnalyticLightEntries(lightsSection = {}) {
     if (area.cameraVisible === true) {
       flags |= LIGHT_FLAG_CAMERA_VISIBLE;
     }
+    flags |= lightBounceLimitFlags(area, 'areas[]');
     const masks = lightBitMaskWords(area.bit, area.lightGroupMaskLo, area.lightGroupMaskHi);
     const weight = Math.max(1e-6, Math.PI * luminance(color) * intensity);
     records.push({
@@ -3380,6 +3409,10 @@ export function buildNativeInputV2(scene, camera, options = {}) {
     : packFlattenedTraceScene(scene, options.parts ?? scene.parts, textureCollector);
 
   const packedTextures = textureCollector.finish();
+  const packedGrids = packGridVolumes(options.gridVolumes ?? scene.gridVolumes, packedTextures.textureTexels.length);
+  if (packedGrids && (packedTextures.textureTexels.length + packedGrids.words.length) * 4 > TEXTURE_POOL_MAX_BYTES) {
+    throw new RangeError(`The textures and the grid volumes need ${(packedTextures.textureTexels.length + packedGrids.words.length) * 4} bytes of texel pool, over its ${TEXTURE_POOL_MAX_BYTES} byte limit. Resample the grids or use smaller textures.`);
+  }
   const packedEmissives = packEmissiveTriangleBuffer(packedGeometry.emissiveList);
   const analyticEntries = buildAnalyticLightEntries(scene.lights);
   const packedLights = packAnalyticLightsBuffer(analyticEntries);
@@ -3410,6 +3443,13 @@ export function buildNativeInputV2(scene, camera, options = {}) {
     rayEpsilon: resolveSurfaceOffset(scene.surfaceOffset, options.rayEpsilon),
     farDistance: Number(scene.farDistance ?? 1e30),
   });
+  let textureTexels = packedTextures.textureTexels;
+  if (packedGrids) {
+    writeGridVolumeKernelParams(kernelParams, packedGrids);
+    textureTexels = new Uint32Array(textureTexels.length + packedGrids.words.length);
+    textureTexels.set(packedTextures.textureTexels, 0);
+    textureTexels.set(packedGrids.words, packedTextures.textureTexels.length);
+  }
 
   return {
     schemaVersion: FORMAT_V2_VERSION,
@@ -3433,7 +3473,7 @@ export function buildNativeInputV2(scene, camera, options = {}) {
     lightToTree: packedLightTree.lightToTree,
     textureDescriptors: packedTextures.textureDescriptors,
     textureCount: counts.textureCount,
-    textureTexels: packedTextures.textureTexels,
+    textureTexels,
     environmentTexels: packedEnvironment.environmentTexels,
   };
 }
@@ -3789,6 +3829,7 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
       direction: [paramF32[16], paramF32[17], paramF32[18]],
       color: [paramF32[20], paramF32[21], paramF32[22]],
       angularRadius: resolveReconstructedSunRadius(Math.acos(cosSun)),
+      ...reconstructedBounceLimit(paramF32[19]),
     };
   }
   const lightFloats = v1Input.lights;
@@ -3809,6 +3850,7 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
         height: lightFloats[b + 15],
         along: [lightFloats[b + 16], lightFloats[b + 17], lightFloats[b + 18]],
         intensity: lightFloats[b + 20],
+        ...reconstructedBounceLimit(lightFloats[b + 23]),
       });
     } else if (type === 1) {
       reconstructedLights.spots.push({
@@ -3822,6 +3864,7 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
         intensity: lightFloats[b + 20],
         range: lightFloats[b + 21],
         softFalloff: lightFloats[b + 22] === 1,
+        ...reconstructedBounceLimit(lightFloats[b + 23]),
       });
     } else {
       reconstructedLights.points.push({
@@ -3832,6 +3875,7 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
         intensity: lightFloats[b + 20],
         range: lightFloats[b + 21],
         softFalloff: lightFloats[b + 22] === 1,
+        ...reconstructedBounceLimit(lightFloats[b + 23]),
       });
     }
   }
@@ -3869,6 +3913,7 @@ export function upgradeNativeInputV1ToV2(v1Input, options = {}, carriedFields = 
     halfWidth: paramF32[32],
     halfHeight: paramF32[33],
     ...readV1ThinLens(paramF32),
+    ...(paramF32[62] > 0 ? { near: paramF32[62] } : {}),
   };
 
   const packedTextures = textureCollector.finish();

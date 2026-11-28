@@ -1,6 +1,6 @@
 {
   "name": "@codepawlhq/cook",
-  "version": "0.1.1",
+  "version": "0.2.1",
   "description": "Cook: a hardware ray traced path tracer on wgpu and Vulkan ray queries, with a Cycles-parity kernel, a scene pack format and a command line.",
   "type": "module",
   "main": "./index.mjs",
@@ -14,6 +14,7 @@
     "./pack-input": "./pack-input.mjs",
     "./pack-input-v2": "./pack-input-v2.mjs",
     "./job-input": "./job-input.mjs",
+    "./grid-volume-input": "./grid-volume-input.mjs",
     "./light-tree-v2": "./light-tree-v2.mjs",
     "./texture-mips": "./texture-mips.mjs",
     "./package.json": "./package.json",
@@ -28,6 +29,7 @@
     "pack-input.mjs",
     "pack-input-v2.mjs",
     "job-input.mjs",
+    "grid-volume-input.mjs",
     "light-tree-v2.mjs",
     "texture-mips.mjs",
     "fetch-addon.mjs",

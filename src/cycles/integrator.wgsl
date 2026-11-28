@@ -77,10 +77,14 @@ fn int_luminance(rgb: vec3<f32>) -> f32 {
   return 0.2126729 * rgb.x + 0.7151522 * rgb.y + 0.0721750 * rgb.z;
 }
 
+// A contribution is kept when it is finite. A scene with dispersion also keeps negative channels: the colour of a single
+// wavelength lies outside the sRGB gamut, so its linear sRGB weight has negative lobes that cancel the positive ones only once
+// the wavelengths of a pixel are summed (Cycles accumulates them signed too). Clamping each sample at zero instead drops the
+// negative lobes and desaturates the fringes while it raises the mean.
 fn int_sanitize_radiance(value: vec3<f32>) -> vec3<f32> {
-  let valid_x = value.x >= 0.0 && value.x < 1.0e30;
-  let valid_y = value.y >= 0.0 && value.y < 1.0e30;
-  let valid_z = value.z >= 0.0 && value.z < 1.0e30;
+  let valid_x = (value.x >= 0.0 || SCENE_HAS_DISPERSION) && abs(value.x) < 1.0e30;
+  let valid_y = (value.y >= 0.0 || SCENE_HAS_DISPERSION) && abs(value.y) < 1.0e30;
+  let valid_z = (value.z >= 0.0 || SCENE_HAS_DISPERSION) && abs(value.z) < 1.0e30;
   return vec3<f32>(
     select(0.0, value.x, valid_x),
     select(0.0, value.y, valid_y),
@@ -461,6 +465,10 @@ fn int_trace_shadow(
     }
   }
 
+  if (SCENE_HAS_GRID_VOLUME && kernel_params.grid_volume_count > 0u) {
+    transmittance *= vg_shadow_transmittance(ray_origin, ray_dir, shadow_t_max);
+  }
+
   return transmittance;
 }
 
@@ -480,10 +488,14 @@ fn int_transform_vector(instance: InstanceRecord, vec_obj: vec3<f32>) -> vec3<f3
   );
 }
 
-fn int_transform_normal(instance: InstanceRecord, normal_obj: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
-  let world_normal = normal_obj.x * instance.world_to_object_row0.xyz
+fn int_transform_normal_unnormalized(instance: InstanceRecord, normal_obj: vec3<f32>) -> vec3<f32> {
+  return normal_obj.x * instance.world_to_object_row0.xyz
     + normal_obj.y * instance.world_to_object_row1.xyz
     + normal_obj.z * instance.world_to_object_row2.xyz;
+}
+
+fn int_transform_normal(instance: InstanceRecord, normal_obj: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+  let world_normal = int_transform_normal_unnormalized(instance, normal_obj);
   let len = length(world_normal);
   if (len > 1.0e-12) {
     return world_normal / len;
@@ -627,12 +639,31 @@ fn int_build_shading_point(surface_hit: IntSurfaceHit, wo: vec3<f32>, ray_cone: 
     lgt_make_orthonormal_basis(shading_normal, &tangent, &bitangent);
   }
 
+  // Cycles' Normal Map node builds the tilted normal in object space and moves it to world space as a normal, so on a
+  // non-uniformly scaled instance the tilt shrinks along the stretched axes. Moving the object-space tangent and bitangent as
+  // normals gives the same result when the map is read as `tangent * x + bitangent * y + normal * z` (#1111).
+  var normal_map_tangent = vec3<f32>(0.0);
+  var normal_map_bitangent = vec3<f32>(0.0);
+  if ((triangle.flags & TRIANGLE_FLAG_HAS_TANGENTS) != 0u && (triangle.flags & TRIANGLE_FLAG_SMOOTH_NORMALS) != 0u) {
+    let object_tangent = bary_w * triangle.tangent0 + bary_u * triangle.tangent1 + bary_v * triangle.tangent2;
+    let object_normal = bary_w * triangle.n0 + bary_u * triangle.n1 + bary_v * triangle.n2;
+    let object_bitangent = cross(object_normal, object_tangent) * select(1.0, -1.0, triangle.tangent_sign < 0.0);
+    let moved_normal_length = length(int_transform_normal_unnormalized(instance, object_normal));
+    if (moved_normal_length > 1.0e-12) {
+      let orientation = select(-1.0, 1.0, is_front) / moved_normal_length;
+      normal_map_tangent = int_transform_normal_unnormalized(instance, object_tangent) * orientation;
+      normal_map_bitangent = int_transform_normal_unnormalized(instance, object_bitangent) * orientation;
+    }
+  }
+
   var emissive_index = INVALID_INDEX;
   if (instance.emissive_base_offset != INVALID_INDEX && triangle.local_emissive_offset != INVALID_INDEX) {
     emissive_index = instance.emissive_base_offset + triangle.local_emissive_offset;
   }
 
   var point: ShadingPoint;
+  point.normal_map_tangent = normal_map_tangent;
+  point.normal_map_bitangent = normal_map_bitangent;
   point.position = pos_world;
   point.ray_t = surface_hit.t;
   point.geometric_normal = geometric_normal;
@@ -906,6 +937,7 @@ fn int_accumulate_volume_direct_sample(
   throughput: vec3<f32>,
   medium_sigma: vec3<f32>,
   in_medium: bool,
+  anisotropy: f32,
   bounce: u32,
   transparent_bounces: u32,
   radiance: ptr<function, vec3<f32>>,
@@ -913,7 +945,7 @@ fn int_accumulate_volume_direct_sample(
   if (sample.valid == 0u || sample.pdf <= 0.0) {
     return;
   }
-  let phase = int_eval_henyey_greenstein(dot(incident_dir, sample.wi), kernel_params.volume_anisotropy);
+  let phase = int_eval_henyey_greenstein(dot(incident_dir, sample.wi), anisotropy);
   let mis_weight = select(lgt_power_heuristic(sample.pdf, phase), 1.0, sample.is_delta != 0u);
   var unshadowed = throughput * sample.radiance * (phase * mis_weight / sample.pdf);
   // The light sample travels through the medium the scatter point sits in, as in the surface estimator.
@@ -1319,6 +1351,9 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
       let sample_index = kernel_params.sample_offset + next_sample;
       next_sample += 1u;
       rng = smp_init(pixel_x, pixel_y, sample_index, kernel_params.seed);
+      if (SCENE_HAS_GRID_VOLUME) {
+        vg_begin_path(rng);
+      }
       let filter_offset = flt_sample_offset(smp_next_2d(&rng));
       let lens_uv = smp_next_2d(&rng);
       let cam_ray = cam_generate_ray(pixel_x, pixel_y, filter_offset, lens_uv);
@@ -1412,6 +1447,33 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         }
       }
 
+      var grid_scattered = false;
+      var phase_anisotropy = kernel_params.volume_anisotropy;
+      if (SCENE_HAS_GRID_VOLUME && kernel_params.grid_volume_count > 0u) {
+        var grid_emission = vec3<f32>(0.0);
+        let grid_track = vg_track_segment(
+          ray_origin,
+          ray_dir,
+          ray_t_min,
+          select(surface_hit.t, volume_scatter_t, volume_scattered),
+          &throughput,
+          &grid_emission,
+        );
+        if (grid_emission.x > 0.0 || grid_emission.y > 0.0 || grid_emission.z > 0.0) {
+          sample_radiance += int_clamp_contribution(grid_emission, i32(bounce) - 1);
+        }
+        if (grid_track.event == VG_EVENT_ABSORB) {
+          break;
+        }
+        if (grid_track.event == VG_EVENT_SCATTER) {
+          grid_scattered = true;
+          volume_scattered = true;
+          volume_scatter_t = grid_track.t;
+          phase_anisotropy = grid_track.anisotropy;
+        }
+      }
+
+      lgt_path_bounce = bounce;
       let segment_end_t = select(surface_hit.t, volume_scatter_t, volume_scattered);
       let analytic_emission = lgt_eval_analytic_lights_along_segment(
         ray_origin,
@@ -1437,13 +1499,15 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if (in_medium) {
           throughput *= exp(-medium_sigma * max(volume_scatter_t - ray_t_min, 0.0));
         }
-        throughput *= kernel_params.volume_albedo;
+        if (!grid_scattered) {
+          throughput *= kernel_params.volume_albedo;
+        }
         let scatter_pos = ray_origin + ray_dir * volume_scatter_t;
         if (!recorded_features) {
           // Depth stays the distance to the first surface of the camera ray, which the trace above already found, so fog
           // does not pull the averaged depth short. A ray that hits no surface writes 0, as it does without fog.
           first_depth = select(0.0, surface_hit.t, surface_hit.hit != 0u);
-          first_albedo = clamp(kernel_params.volume_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+          first_albedo = select(clamp(kernel_params.volume_albedo, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0), grid_scattered);
           first_normal = -ray_dir;
           recorded_features = true;
         }
@@ -1451,17 +1515,17 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         if (SCENE_HAS_ANALYTIC_LIGHTS && kernel_params.light_count > 0u) {
           smp_seek(&rng, step, SMP_SLOT_VOLUME_ANALYTIC_PICK);
           let light_samp = lgt_sample_analytic_light(scatter_pos, 0xFFFFFFFFu, 0xFFFFFFFFu, smp_next_1d(&rng), smp_next_2d(&rng));
-          int_accumulate_volume_direct_sample(light_samp, scatter_pos, ray_dir, throughput, medium_sigma, in_medium, bounce, transparent_bounces, &sample_radiance);
+          int_accumulate_volume_direct_sample(light_samp, scatter_pos, ray_dir, throughput, medium_sigma, in_medium, phase_anisotropy, bounce, transparent_bounces, &sample_radiance);
         }
         if (SCENE_HAS_ENV_IMPORTANCE && kernel_params.env_width > 0u && kernel_params.env_height > 0u && kernel_params.background_mis_weight > 0.0) {
           smp_seek(&rng, step, SMP_SLOT_VOLUME_ENVIRONMENT);
           let env_samp = lgt_sample_environment(scatter_pos, smp_next_4d(&rng));
-          int_accumulate_volume_direct_sample(env_samp, scatter_pos, ray_dir, throughput, medium_sigma, in_medium, bounce, transparent_bounces, &sample_radiance);
+          int_accumulate_volume_direct_sample(env_samp, scatter_pos, ray_dir, throughput, medium_sigma, in_medium, phase_anisotropy, bounce, transparent_bounces, &sample_radiance);
         }
 
         var phase_pdf = 0.0;
         smp_seek(&rng, step, SMP_SLOT_VOLUME_PHASE);
-        let next_dir = int_sample_henyey_greenstein(ray_dir, kernel_params.volume_anisotropy, smp_next_2d(&rng), &phase_pdf);
+        let next_dir = int_sample_henyey_greenstein(ray_dir, phase_anisotropy, smp_next_2d(&rng), &phase_pdf);
         bounce += 1u;
         volume_bounces += 1u;
         if (bounce >= limit_bounce || volume_bounces >= limit_volume) {

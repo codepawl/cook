@@ -18,9 +18,11 @@ include!(concat!(env!("OUT_DIR"), "/cycles_manifest_files.rs"));
 // ---- KernelParamsV2 byte offsets (verified against pack-input-v2.mjs and abi.wgsl) ----
 const KERNEL_FLAG_LIGHT_TREE_PROBE: u32 = 128;
 const KERNEL_FLAG_TEXTURE_MIPS: u32 = 2048;
-const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 8192;
-/// Byte offset of `caustic_photons` (u32[81]): light paths per pixel sample while the caustic flag is set.
-const KP_CAUSTIC_PHOTONS_BYTE: usize = 324;
+const KERNEL_FLAG_HAS_GRID_VOLUME: u32 = 8192;
+const KP_GRID_VOLUME_COUNT_BYTE: usize = 324; // u32[81]
+const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 16384;
+/// Byte offset of `caustic_photons` (u32[83]): light paths per pixel sample while the caustic flag is set.
+const KP_CAUSTIC_PHOTONS_BYTE: usize = 332;
 const KP_KERNEL_FLAGS_BYTE: usize = 32;    // u32[8]
 const KP_ENV_WIDTH_BYTE: usize = 192;      // u32[48]
 const KP_ENV_HEIGHT_BYTE: usize = 196;     // u32[49]
@@ -243,8 +245,13 @@ pub(crate) fn check_frame_params_keep_scene_counts(session_kernel_params: &[u8],
 const UPDATABLE_SCENE_WORD_OFFSETS: [usize; 3] = [268, 272, 292];
 
 /// Checks that the kernel parameters of a session update describe a scene of the same shape as the session's: the same
-/// counts, environment and texel pool offsets. The light and emission selection weights may differ.
-pub(crate) fn check_update_params_keep_scene_shape(session_kernel_params: &[u8], update_kernel_params: &[u8]) -> Result<()> {
+/// counts, environment and texel pool offsets. The light and emission selection weights may differ. An update that brings a
+/// new triangle table (`new_triangle_count`) may change the triangle count, which must then equal the table's.
+pub(crate) fn check_update_params_keep_scene_shape(
+    session_kernel_params: &[u8],
+    update_kernel_params: &[u8],
+    new_triangle_count: Option<u32>,
+) -> Result<()> {
     for (name, byte_offset) in SCENE_BOUND_FIELDS {
         if UPDATABLE_SCENE_WORD_OFFSETS.contains(&byte_offset) {
             continue;
@@ -253,6 +260,15 @@ pub(crate) fn check_update_params_keep_scene_shape(session_kernel_params: &[u8],
             return Err(failure(format!(
                 "kernelParams must hold the 336 byte KernelParamsV2 block to read {name} at byte {byte_offset}."
             )));
+        }
+        if let (Some(triangle_count), true) = (new_triangle_count, byte_offset == KP_TRIANGLE_COUNT_BYTE) {
+            let update_word = read_u32_le(update_kernel_params, byte_offset);
+            if update_word != triangle_count {
+                return Err(failure(format!(
+                    "triangleCount is {triangle_count} in the new triangle table but {update_word} in kernelParams (byte {byte_offset}). The two must match; pack both from the same scene."
+                )));
+            }
+            continue;
         }
         let session_word = read_u32_le(session_kernel_params, byte_offset);
         let update_word = read_u32_le(update_kernel_params, byte_offset);
@@ -531,6 +547,7 @@ pub(crate) fn specialize_kernel_source(source: &str, scene: &SceneSpecialization
     let env_total_weight = read_f32_le(kp, KP_ENV_TOTAL_WEIGHT_BYTE);
 
     let has_volume = (kernel_flags & 2) != 0 && volume_density > 0.0;
+    let has_grid_volume = (kernel_flags & KERNEL_FLAG_HAS_GRID_VOLUME) != 0 && read_u32_le(kp, KP_GRID_VOLUME_COUNT_BYTE) > 0;
     let has_env_importance = env_width > 0 && env_height > 0 && env_total_weight > 0.0;
     let has_light_tree = (kernel_flags & 1) != 0 && scene.light_tree_node_count > 0;
     let SceneSpecialization {
@@ -593,6 +610,10 @@ pub(crate) fn specialize_kernel_source(source: &str, scene: &SceneSpecialization
     }
     if has_dispersion {
         result = result.replace("const SCENE_HAS_DISPERSION: bool = false;", "const SCENE_HAS_DISPERSION: bool = true;");
+    }
+    // Defaults to `false` like the two above: a pack with no grid volumes compiles to the kernel it had before they existed.
+    if has_grid_volume {
+        result = result.replace("const SCENE_HAS_GRID_VOLUME: bool = false;", "const SCENE_HAS_GRID_VOLUME: bool = true;");
     }
     specialize!(EMISSIVE_TRIANGLES, has_emissive_triangles);
     specialize!(EMISSION_MAP, has_emission_map);
@@ -761,6 +782,33 @@ mod specialization_tests {
     }
 
     #[test]
+    fn grid_volumes_compile_in_only_for_a_pack_that_carries_them() {
+        let source = "const SCENE_HAS_GRID_VOLUME: bool = false;";
+        let scene = scan_scene_specialization(&dummy_input(&make_kp(0, 0.0, 0, 0, 0.0), &[], &[], &[]));
+
+        let without = make_kp(0, 0.0, 0, 0, 0.0);
+        assert_eq!(specialize_kernel_source(source, &scene, &without), source, "no flag, no grids: the default stays false");
+
+        let mut flag_without_grids = make_kp(KERNEL_FLAG_HAS_GRID_VOLUME, 0.0, 0, 0, 0.0);
+        assert_eq!(specialize_kernel_source(source, &scene, &flag_without_grids), source, "the flag alone with a count of 0 compiles no grid code");
+
+        flag_without_grids[KP_GRID_VOLUME_COUNT_BYTE..KP_GRID_VOLUME_COUNT_BYTE + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(specialize_kernel_source(source, &scene, &flag_without_grids).contains("const SCENE_HAS_GRID_VOLUME: bool = true;"));
+
+        let mut count_without_flag = make_kp(0, 0.0, 0, 0, 0.0);
+        count_without_flag[KP_GRID_VOLUME_COUNT_BYTE..KP_GRID_VOLUME_COUNT_BYTE + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(specialize_kernel_source(source, &scene, &count_without_flag), source, "a count with no flag is not a grid volume pack");
+    }
+
+    #[test]
+    fn the_kernel_carries_the_grid_volume_module_in_the_manifest() {
+        let kernel = assemble_cycles_kernel().expect("the manifest assembles");
+        assert!(kernel.contains("fn vg_track_segment("), "the delta tracking walk");
+        assert!(kernel.contains("fn vg_shadow_transmittance("), "the ratio tracking walk");
+        assert!(kernel.contains("const SCENE_HAS_GRID_VOLUME: bool = false;"), "the default compiles no grid code");
+    }
+
+    #[test]
     fn specialize_glass_and_volume_on_matching_scene() {
         let kp = make_kp(2, 1.0, 1920, 1080, 42.0); // KERNEL_FLAG_HAS_VOLUME=2, volume>0, env
         let mat = make_mat(0.5, 0.0, 0.0, 0.0, 0.0, 0, 0, -1, -1); // transmission_weight > 0
@@ -862,6 +910,8 @@ const SCENE_HAS_DIFFUSE_TRANSMISSION: bool = false;";
         glass_ior = bsdf_glass_dispersive_ior("), "the index follows the wavelength only when on");
         assert!(kernel.contains("if (SCENE_HAS_DISPERSION && arrayLength(&materials) >= 2u * kernel_params.material_count) {"));
         assert!(kernel.contains("fn closure_build(point: ptr<function, ShadingPoint>, wo: vec3<f32>, wavelength_um: f32)"));
+        // A negative channel survives the sanitising of a sample only for a dispersive scene: the spectral weight has negative lobes.
+        assert!(kernel.contains("let valid_x = (value.x >= 0.0 || SCENE_HAS_DISPERSION) && abs(value.x) < 1.0e30;"));
     }
 
     #[test]
@@ -954,7 +1004,7 @@ const SCENE_HAS_DIFFUSE_TRANSMISSION: bool = false;";
         let kernel = assemble_cycles_kernel().expect("the kernel assembles");
         let scale = crate::host::film::CAUSTIC_FIXED_POINT_SCALE;
         assert!(kernel.contains(&format!("const LT_FIXED_POINT_SCALE: f32 = {scale:.1};")));
-        assert!(kernel.contains("const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 8192u;"));
+        assert!(kernel.contains("const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 16384u;"));
         assert!(kernel.contains("@group(0) @binding(15) var<storage, read_write> caustic_splat: array<atomic<u32>>;"));
         assert!(kernel.contains("if (FRAME_HAS_CAUSTIC_LIGHT_TRACING && kernel_params.caustic_photons > 0u) {"));
         assert!(kernel.contains("if (FRAME_HAS_CAUSTIC_LIGHT_TRACING && lt_left_surface_vertex && lt_caster_chain > 0u) {"));
@@ -1073,7 +1123,7 @@ fn ").unwrap_or(sample_body.len());
         for byte_offset in UPDATABLE_SCENE_WORD_OFFSETS {
             let mut reweighted = session_params.clone();
             reweighted[byte_offset..byte_offset + 4].copy_from_slice(&0x4000_0000u32.to_le_bytes());
-            assert!(check_update_params_keep_scene_shape(&session_params, &reweighted).is_ok(), "byte {byte_offset}");
+            assert!(check_update_params_keep_scene_shape(&session_params, &reweighted, None).is_ok(), "byte {byte_offset}");
         }
         for (name, byte_offset) in SCENE_BOUND_FIELDS {
             if UPDATABLE_SCENE_WORD_OFFSETS.contains(&byte_offset) {
@@ -1081,13 +1131,28 @@ fn ").unwrap_or(sample_body.len());
             }
             let mut reshaped = session_params.clone();
             reshaped[byte_offset..byte_offset + 4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
-            let message = check_update_params_keep_scene_shape(&session_params, &reshaped)
+            let message = check_update_params_keep_scene_shape(&session_params, &reshaped, None)
                 .expect_err("a changed scene shape must be refused")
                 .to_string();
             assert!(message.contains(name), "{name}: {message}");
             assert!(message.contains("create a new session"), "{name}: {message}");
         }
-        assert!(check_update_params_keep_scene_shape(&session_params, &session_params[..64]).is_err());
+        assert!(check_update_params_keep_scene_shape(&session_params, &session_params[..64], None).is_err());
+    }
+
+    #[test]
+    fn an_update_with_a_new_triangle_table_may_change_the_triangle_count_to_the_tables_count() {
+        let session_params = make_kp(0, 0.0, 512, 256, 3.0);
+        let mut grown = session_params.clone();
+        grown[KP_TRIANGLE_COUNT_BYTE..KP_TRIANGLE_COUNT_BYTE + 4].copy_from_slice(&777u32.to_le_bytes());
+        assert!(check_update_params_keep_scene_shape(&session_params, &grown, Some(777)).is_ok());
+        let message = check_update_params_keep_scene_shape(&session_params, &grown, Some(500)).unwrap_err().to_string();
+        assert!(message.contains("triangleCount") && message.contains("500") && message.contains("777"), "{message}");
+        let message = check_update_params_keep_scene_shape(&session_params, &grown, None).unwrap_err().to_string();
+        assert!(message.contains("triangleCount") && message.contains("create a new session"), "{message}");
+        let mut other_count = grown.clone();
+        other_count[KP_MATERIAL_COUNT_BYTE..KP_MATERIAL_COUNT_BYTE + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(check_update_params_keep_scene_shape(&session_params, &other_count, Some(777)).is_err());
     }
 
     #[test]
@@ -1252,11 +1317,13 @@ fn ").unwrap_or(sample_body.len());
     #[test]
     fn a_normal_mapped_lobe_is_zeroed_below_the_smooth_surface_by_the_bump_shadowing_term() {
         let kernel = assemble_cycles_kernel().expect("the kernel assembles");
-        let function_start = kernel.find("fn closure_passes_bump_shadowing(").expect("the bump shadowing term exists");
+        let function_start = kernel.find("fn closure_bump_shadowing_weight(").expect("the bump shadowing term exists");
         let function_body = &kernel[function_start..];
-        assert!(function_body.contains("if (all(lobe_normal == smooth_normal)) {\n    return true;"), "an unmapped lobe is never affected");
-        assert!(function_body.contains("dot(smooth_normal, wi) * dot(smooth_normal, lobe_normal) * dot(lobe_normal, wi)"));
-        assert!(function_body.contains("return product >= 0.0;"));
+        assert!(function_body.contains("if (all(lobe_normal == smooth_normal)) {\n    return 1.0;"), "an unmapped lobe is never affected");
+        assert!(function_body.contains("cos_smooth_wi * cos_smooth_lobe * dot(lobe_normal, wi)"));
+        assert!(function_body.contains("if (product < 0.0) {\n    return 0.0;"));
+        assert!(function_body.contains("let bump_alpha2 = clamp(0.125 * tan2_deviation, 0.0, 1.0);"), "a diffuse lobe is softened as Cycles does");
+        assert!(function_body.contains("return bsdf_mf_g1(bump_alpha2, cos_incoming);"));
 
         let build_start = kernel.find("fn closure_build(").expect("the closure builder exists");
         assert!(kernel[build_start..].contains("closure.smooth_normal = bsdf_mf_safe_normalize_fallback((*point).shading_normal, (*point).geometric_normal);"));
@@ -1264,10 +1331,27 @@ fn ").unwrap_or(sample_body.len());
         let eval_start = kernel.find("fn closure_eval(").expect("the closure evaluation exists");
         let eval_body = &kernel[eval_start..];
         let gate = eval_body
-            .find("if (SCENE_HAS_NORMAL_MAP && !closure_passes_bump_shadowing(lobe_copy.normal, (*closure).smooth_normal, wi)) {")
+            .find("bump_shadowing = closure_bump_shadowing_weight(lobe_copy.lobe_type, lobe_copy.normal, (*closure).smooth_normal, wi);")
             .expect("the term is gated by the normal map constant");
+        assert!(eval_body.contains("if (SCENE_HAS_NORMAL_MAP) {\n      bump_shadowing"));
+        assert!(eval_body.contains("total_value = total_value + ev.value * bump_shadowing;"), "the value is scaled and the pdf is not");
         let lobe_eval = eval_body.find("closure_eval_single_lobe(&lobe_copy, wi, wo)").expect("the lobe is evaluated");
         assert!(gate < lobe_eval, "the lobe is skipped before it is evaluated");
+    }
+
+    #[test]
+    fn a_normal_map_frame_moves_the_object_space_tangent_and_bitangent_like_normals_as_cycles_does() {
+        let kernel = assemble_cycles_kernel().expect("the kernel assembles");
+        let frame_start = kernel.find("var normal_map_tangent = vec3<f32>(0.0);").expect("the normal map frame is built");
+        let frame_body = &kernel[frame_start..];
+        assert!(frame_body.contains("let object_bitangent = cross(object_normal, object_tangent) * select(1.0, -1.0, triangle.tangent_sign < 0.0);"));
+        assert!(frame_body.contains("normal_map_tangent = int_transform_normal_unnormalized(instance, object_tangent) * orientation;"));
+        assert!(frame_body.contains("normal_map_bitangent = int_transform_normal_unnormalized(instance, object_bitangent) * orientation;"));
+
+        let build_start = kernel.find("fn closure_build(").expect("the closure builder exists");
+        let build_body = &kernel[build_start..];
+        assert!(build_body.contains("shading_n = closure_apply_normal_map(mat.normal_tex, mat.normal_scale, point, smooth_normal, map_t, map_b);"));
+        assert!(build_body.contains("map_t = (*point).normal_map_tangent;"), "a triangle with tangents reads its map through the moved frame");
     }
 
     #[test]
@@ -1497,7 +1581,7 @@ fn ").unwrap_or(sample_body.len());
         let frame_message = check_frame_params_keep_scene_counts(&session_params, &other_portals).unwrap_err().to_string();
         assert!(frame_message.contains("portalCount"), "{frame_message}");
         assert!(frame_message.contains("from 2 to 3"), "{frame_message}");
-        let update_message = check_update_params_keep_scene_shape(&session_params, &other_portals).unwrap_err().to_string();
+        let update_message = check_update_params_keep_scene_shape(&session_params, &other_portals, None).unwrap_err().to_string();
         assert!(update_message.contains("portalCount"), "{update_message}");
         assert!(update_message.contains("from 2 to 3"), "{update_message}");
     }
@@ -1683,7 +1767,13 @@ mod tests {
         let fetch_start = kernel.find("fn texture_fetch_texel(").expect("the shared texel fetch exists");
         let fetch_end = fetch_start + kernel[fetch_start..].find("\n}").expect("the fetch function ends");
         let reads_inside_fetch = kernel[fetch_start..fetch_end].matches("texture_texels[").count();
-        assert_eq!(kernel.matches("texture_texels[").count(), reads_inside_fetch);
+        // The grid volume module reads its tables and voxels through `vg_word`, which is not a texture sampler.
+        let grid_word_start = kernel.find("fn vg_word(").expect("the grid volume word reader exists");
+        let grid_word_end = grid_word_start + kernel[grid_word_start..].find("
+}").expect("the grid word reader ends");
+        let reads_inside_grid_word = kernel[grid_word_start..grid_word_end].matches("texture_texels[").count();
+        assert_eq!(reads_inside_grid_word, 1);
+        assert_eq!(kernel.matches("texture_texels[").count(), reads_inside_fetch + reads_inside_grid_word);
         assert!(reads_inside_fetch > 0);
         assert!(!kernel.contains("fn int_sample_texture_channel"));
         assert!(!kernel.contains("fn int_wrap_coord"));
@@ -1837,14 +1927,22 @@ mod tests {
     #[test]
     fn a_mip_level_is_found_by_walking_the_halving_chain_from_level_0() {
         let kernel = assemble_cycles_kernel().expect("the kernel assembles");
-        let walk_start = kernel.find("fn texture_level_descriptor(").expect("the level descriptor walk exists");
+        let walk_start = kernel.find("fn texture_next_level_descriptor(").expect("the level descriptor step exists");
         let walk_end = walk_start + kernel[walk_start..].find("\n}").expect("the walk ends");
         let walk = &kernel[walk_start..walk_end];
         assert!(walk.contains("select(1u, 4u, format == 2u)"));
         assert!(walk.contains("level_desc.width * level_desc.height * words_per_texel"));
         assert!(walk.contains("max(level_desc.width >> 1u, 1u)"));
         assert!(walk.contains("max(level_desc.height >> 1u, 1u)"));
-        assert!(kernel.contains("return mix(lower, upper, blend);"), "two decoded levels blend in linear light");
+        assert!(kernel.contains("blended = mix(lower, filtered, blend);"), "two decoded levels blend in linear light");
+        let trilinear_start = kernel.find("fn texture_filter_trilinear(").expect("the trilinear read exists");
+        let trilinear_end = trilinear_start + kernel[trilinear_start..].find("
+}").expect("the trilinear read ends");
+        assert_eq!(
+            kernel[trilinear_start..trilinear_end].matches("texture_filter_level(").count(),
+            1,
+            "both levels go through one call site, so the level filter is compiled once per texture read (#1171)"
+        );
         let level_start = kernel.find("fn texture_filter_level(").expect("the level filter exists");
         let level_end = level_start + kernel[level_start..].find("\n}").expect("the level filter ends");
         let level_filter = &kernel[level_start..level_end];

@@ -421,8 +421,6 @@ export function readAdapterCapacity() {
   return addon.adapterCapacity();
 }
 
-const warnedAddonPaths = new Set();
-
 /** The version the package.json next to this file declares: the addon built from this checkout reports the same one. */
 function readPackageVersion() {
   const packageJsonPath = join(PACKAGE_DIRECTORY, 'package.json');
@@ -430,12 +428,17 @@ function readPackageVersion() {
 }
 
 /**
- * Compares what an addon reports about its build (`addonBuildInfo()`) with this package. Returns
- * `{ status: 'match' }`, `{ status: 'unknown' }` for an addon that lacks the export (prebuilt v0.1.0 and v0.1.1), or
- * `{ status: 'mismatch', differences: [...] }` where each difference says what differs.
+ * Compares what an addon reports about its build (`addonBuildInfo()`) with this package. Returns `{ status: 'match' }`, or
+ * `{ status: 'mismatch', differences: [...] }` where each difference says what differs. An addon that lacks the export
+ * (prebuilt v0.1.0 and v0.1.1) or the KernelParamsV2 size is a mismatch: it is older than this package.
  */
-export function compareAddonBuildInfo(addonBuildInfo, expected = { version: readPackageVersion(), packRevision: PACK_REVISION }) {
-  if (typeof addonBuildInfo !== 'function') return { status: 'unknown' };
+export function compareAddonBuildInfo(
+  addonBuildInfo,
+  expected = { version: readPackageVersion(), packRevision: PACK_REVISION, kernelParamsBytes: STRUCT_STRIDES_V2.kernelParams }
+) {
+  if (typeof addonBuildInfo !== 'function') {
+    return { status: 'mismatch', differences: ['the addon does not export addonBuildInfo, so it was built before this package'] };
+  }
   const reported = addonBuildInfo();
   const differences = [];
   if (reported.version !== expected.version) {
@@ -444,22 +447,20 @@ export function compareAddonBuildInfo(addonBuildInfo, expected = { version: read
   if (reported.packRevision !== expected.packRevision) {
     differences.push(`the addon reads pack revision ${reported.packRevision} and the package writes pack revision ${expected.packRevision}`);
   }
+  if (reported.kernelParamsBytes !== expected.kernelParamsBytes) {
+    differences.push(
+      `the addon reads KernelParamsV2 blocks of ${reported.kernelParamsBytes ?? 'an unreported number of'} bytes and the package writes ${expected.kernelParamsBytes} bytes`
+    );
+  }
   return differences.length === 0 ? { status: 'match' } : { status: 'mismatch', differences };
 }
 
-/** Throws when the addon was built from other sources than this package; warns once when it cannot tell. */
+/** Throws when the addon was built from other sources than this package, before any trace can fail deep inside the kernel. */
 export function verifyAddonBuildInfo(addon, addonPath, expected) {
   const result = compareAddonBuildInfo(addon.addonBuildInfo, expected);
   if (result.status === 'mismatch') {
     throw new Error(
-      `The native addon at ${JSON.stringify(addonPath)} does not match this package: ${result.differences.join('; ')}. Run \`npx cook fetch-addon\` to download the addon of this version, or \`npm run build\` to compile it from these sources.`
-    );
-  }
-  if (result.status === 'unknown' && !warnedAddonPaths.has(addonPath)) {
-    warnedAddonPaths.add(addonPath);
-    process.emitWarning(
-      `The native addon at ${JSON.stringify(addonPath)} predates the version check, so Cook cannot tell whether it matches this package. If renders fail oddly, run \`npx cook fetch-addon\` or \`npm run build\`.`,
-      'CookAddonWarning'
+      `The Cook addon at ${JSON.stringify(addonPath)} does not match this package: ${result.differences.join('; ')}. Run \`npx cook fetch-addon\` after a release, or rebuild with \`npm run build\` (node build.mjs).`
     );
   }
 }
@@ -580,11 +581,10 @@ function validateProgressiveOptions({ accumulate, targetSamples, samples }) {
 // ---- Scene updates ----
 
 const UPDATE_COUNT_NAMES = [
-  'instanceCount', 'triangleCount', 'materialCount', 'emissiveTriangleCount', 'lightCount', 'portalCount', 'lightTreeNodeCount', 'lightTreeEmitterCount', 'textureCount',
+  'instanceCount', 'materialCount', 'emissiveTriangleCount', 'lightCount', 'portalCount', 'lightTreeNodeCount', 'lightTreeEmitterCount', 'textureCount',
 ];
 // Tables a session update cannot change, with what each holds, for the error.
 const UPDATE_FIXED_TABLES = [
-  ['triangles', 'the geometry'],
   ['textureDescriptors', 'the textures'],
   ['textureTexels', 'the textures'],
   ['environmentTexels', 'the environment map'],
@@ -647,10 +647,12 @@ export function planNativeSessionUpdate(currentInput, nextInput) {
   checkUpdateKeepsRecordCounts(currentInput, nextInput);
   checkUpdateKeepsFixedTables(currentInput, nextInput);
   const changedTables = {};
+  const geometryChanged = !sameTableBytes(currentInput.triangles, nextInput.triangles);
+  if (geometryChanged) changedTables.triangles = nextInput.triangles;
   for (const name of UPDATE_VALUE_TABLES) {
     if (!sameTableBytes(currentInput[name], nextInput[name])) changedTables[name] = nextInput[name];
   }
-  if (changedTables.instances !== undefined) {
+  if (changedTables.instances !== undefined && !geometryChanged) {
     checkUpdateKeepsInstanceMeshes(currentInput.instances, nextInput.instances);
   }
   return changedTables;
@@ -735,8 +737,11 @@ export function wrapNativeSession(nativeSession, sessionInput, sessionOptions) {
  * `update(newInput)` takes a FORMAT-v2 input packed from the same scene with other material values, lights, emission or instance
  * transforms and applies it without a new pipeline or BLAS build (the TLAS is rebuilt when a transform changed). It returns
  * `uploadedTables`, `accelerationRebuilt`, `changedInstances`, `kernelRespecialized` and the seconds. It clears the film, and a
- * following frame equals the `traceNative` render of `newInput`. A change of record counts, geometry, textures, the environment
- * map or of the mesh an instance places is refused with an error that says to create a new session.
+ * following frame equals the `traceNative` render of `newInput`. With another `triangles` table (a geometry update) it also
+ * returns `changedMeshes`: only the meshes whose triangles changed get a new BLAS, the others are kept, and the TLAS is rebuilt;
+ * a mesh may have another triangle count. A change of record counts (other than `triangleCount` with its table), textures, the
+ * environment map, the set of meshes, or of the mesh an instance places without a new triangle table is refused with an error
+ * that says to create a new session.
  */
 export function createNativeSession(input, options = {}) {
   const sessionInput = resolveSessionCreation(input, options);

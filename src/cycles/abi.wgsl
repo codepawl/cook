@@ -57,12 +57,14 @@ const KERNEL_FLAG_TEXTURE_MIPS: u32 = 2048u;
 // Set: each vertex traces one shadow ray for one of its direct light samples, picked in proportion to the luminance of the unshadowed
 // contribution, instead of one ray per sample. Same mean, fewer rays. Clear (default): every direct sample gets its own shadow ray.
 const KERNEL_FLAG_SHADOW_RAY_PICK: u32 = 4096u;
+// Set: the pack carries dense grid volumes (`grid_volume_count`, `grid_table_offset`; FORMAT-v2.md, "Grid volumes"). Clear: none, and the kernel is compiled without them.
+const KERNEL_FLAG_HAS_GRID_VOLUME: u32 = 8192u;
 // Set (`caustics: "light-tracing"`): paths also start on the emissive triangles, follow only smooth glass and mirror bounces, and from
 // the first diffuse hit after at least one such bounce are connected to the pinhole camera and splatted into `caustic_splat`
 // (`KernelParamsV2.caustic_photons` paths per pixel sample). The camera paths then drop the same light: a path that leaves a diffuse
 // vertex, crosses a smooth glass or mirror bounce and reaches an emitter counts nothing. Clear (default): none of this exists in the
 // compiled kernel (the host sets `FRAME_HAS_CAUSTIC_LIGHT_TRACING` to false), so the image is the one without the option, bit for bit.
-const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 8192u;
+const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 16384u;
 
 // `KernelParamsV2.filter_type` values.
 const FILTER_BOX: u32 = 0u;
@@ -100,6 +102,9 @@ const LIGHT_FLAG_PORTAL: u32 = 8u;
 const LIGHT_FLAG_NORMALIZE: u32 = 16u;
 // A point or spot light with a radius is an oriented disk facing the shading point (Blender's `use_soft_falloff`), not a sphere.
 const LIGHT_FLAG_SOFT_FALLOFF: u32 = 32u;
+// Bits 8..15 of `LightRecord.flags`: the light's own bounce limit as `limit + 1`, `0` for none (FORMAT-v2.md section 6).
+const LIGHT_BOUNCE_LIMIT_SHIFT: u32 = 8u;
+const LIGHT_BOUNCE_LIMIT_MASK: u32 = 255u;
 
 // `MaterialRecord.flags` bits.
 const MATERIAL_FLAG_MULTISCATTER_GGX: u32 = 1u;
@@ -128,6 +133,8 @@ const CLOSURE_CANDIDATE_CAPACITY: u32 = select(MAX_CLOSURE_LOBES, MAX_CLOSURE_CA
 // Scene feature flags. The host rewrites `true` to `false` for features the packed scene never uses,
 // so the guarded code is dead in that pipeline. `true` is the safe default.
 const SCENE_HAS_VOLUME: bool = true;
+// Dense grid volumes. Like the diffuse transmission flag below, `false` is the safe default: only the specialization turns it on.
+const SCENE_HAS_GRID_VOLUME: bool = false;
 const SCENE_HAS_ALPHA_MASK: bool = true;
 const SCENE_HAS_TRANSPARENT: bool = true;
 const SCENE_HAS_GLASS: bool = true;
@@ -260,10 +267,11 @@ struct KernelParamsV2 {
 
   // Anamorphic bokeh: the aperture width over its height (Cycles `aperture_ratio`); `0.0` is read as `1.0`.
   aperture_ratio: f32,
+  // Dense grid volumes: the number of descriptors and the word offset of the first one in `texture_texels`; `0` and `0` for none.
+  grid_volume_count: u32,
+  grid_table_offset: u32,
   // Light paths traced per pixel sample when KERNEL_FLAG_CAUSTIC_LIGHT_TRACING is set (1 to 64); `0` otherwise.
   caustic_photons: u32,
-  reserved_aperture_1: u32,
-  reserved_aperture_2: u32,
 }
 
 // 160 bytes (10 x 16 B), alignment 16 B.
@@ -538,6 +546,13 @@ struct ShadingPoint {
 
   // Width of the ray footprint on the surface in `uv0` units; 0 reads every texture at level 0.
   uv_footprint: f32,
+
+  // The tangent and bitangent of a tangent-space normal map, as Cycles' Normal Map node builds them: from the unnormalised
+  // object-space tangent, vertex normal and handedness, then moved to world space like a normal (inverse transpose) and divided by
+  // the length of the moved vertex normal, so `tangent * x + bitangent * y + shading_normal * z` is that node's result. Zero when
+  // the triangle has no tangents or smooth normals; the map then uses `tangent` and `bitangent`.
+  normal_map_tangent: vec3<f32>,
+  normal_map_bitangent: vec3<f32>,
 }
 
 // Single BSDF lobe parameterized by L4 closure setup.

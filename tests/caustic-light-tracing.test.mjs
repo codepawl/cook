@@ -61,7 +61,7 @@ test('caustics "light-tracing" sets the flag and the photon word (1 by default) 
   for (let byte = 0; byte < plain.kernelParams.byteLength; byte++) {
     if (plain.kernelParams[byte] !== traced.kernelParams[byte]) differing.push(byte);
   }
-  assert.ok(differing.every(byte => (byte >= 32 && byte < 36) || (byte >= 324 && byte < 328)), `bytes ${differing}`);
+  assert.ok(differing.every(byte => (byte >= KERNEL_FLAGS_BYTE_OFFSET && byte < KERNEL_FLAGS_BYTE_OFFSET + 4) || (byte >= KERNEL_PARAMS_V2_CAUSTIC_PHOTONS_BYTE_OFFSET && byte < KERNEL_PARAMS_V2_CAUSTIC_PHOTONS_BYTE_OFFSET + 4)), `bytes ${differing}`);
   assert.equal(wordsOf(packLitFloor({ caustics: 'light-tracing', causticPhotons: 7 })).photons, 7);
 });
 
@@ -78,7 +78,7 @@ test('a caustics option the kernel cannot use is refused with what to pass', () 
 test('the kernel text keeps the light tracing behind the frame flag and the splat at binding 15', () => {
   const integrator = readFileSync(new URL('../src/cycles/integrator.wgsl', import.meta.url), 'utf8');
   const abi = readFileSync(new URL('../src/cycles/abi.wgsl', import.meta.url), 'utf8');
-  assert.match(abi, /const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 8192u;/);
+  assert.match(abi, /const KERNEL_FLAG_CAUSTIC_LIGHT_TRACING: u32 = 16384u;/);
   assert.match(abi, /const FRAME_HAS_CAUSTIC_LIGHT_TRACING: bool = true;/);
   assert.match(abi, /@group\(0\) @binding\(15\) var<storage, read_write> caustic_splat: array<atomic<u32>>;/);
   assert.match(integrator, /if \(FRAME_HAS_CAUSTIC_LIGHT_TRACING && kernel_params\.caustic_photons > 0u\)/);
