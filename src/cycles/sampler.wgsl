@@ -44,7 +44,7 @@ struct SmpState {
 }
 
 // Rows 1 to 3 of Cycles' `sobol_burley_table` (kernel/tables.h); row 0 is the identity and handled by bit reversal.
-var<private> SMP_SOBOL_TABLE: array<u32, 96> = array<u32, 96>(
+const SMP_SOBOL_TABLE: array<u32, 96> = array<u32, 96>(
     0x00000001u, 0x00000003u, 0x00000005u, 0x0000000fu,
     0x00000011u, 0x00000033u, 0x00000055u, 0x000000ffu,
     0x00000101u, 0x00000303u, 0x00000505u, 0x00000f0fu,

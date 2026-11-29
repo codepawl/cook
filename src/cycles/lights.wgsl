@@ -837,10 +837,14 @@ fn lgt_sample_tree_emitter(
 }
 
 fn lgt_direction_to_env_uv(direction: vec3<f32>, polar_out: ptr<function, f32>) -> vec2<f32> {
-  let cosine = cos(kernel_params.env_rotation);
-  let sine = sin(kernel_params.env_rotation);
-  let map_x = cosine * direction.x - sine * direction.z;
-  let map_z = sine * direction.x + cosine * direction.z;
+  var map_x = direction.x;
+  var map_z = direction.z;
+  if (kernel_params.env_rotation != 0.0) {
+    let cosine = cos(kernel_params.env_rotation);
+    let sine = sin(kernel_params.env_rotation);
+    map_x = cosine * direction.x - sine * direction.z;
+    map_z = sine * direction.x + cosine * direction.z;
+  }
   let u_raw = atan2(map_x, -map_z) * INV_TWO_PI + 0.5;
   let u_wrapped = u_raw - floor(u_raw);
   let polar = acos(clamp(direction.y, -1.0, 1.0));
@@ -854,9 +858,12 @@ fn lgt_env_uv_to_direction(uv: vec2<f32>, polar_out: ptr<function, f32>) -> vec3
   let sin_polar = sin(polar);
   let map_x = sin_polar * sin(azimuth);
   let map_z = -sin_polar * cos(azimuth);
+  *polar_out = polar;
+  if (kernel_params.env_rotation == 0.0) {
+    return vec3<f32>(map_x, cos(polar), map_z);
+  }
   let cosine = cos(kernel_params.env_rotation);
   let sine = sin(kernel_params.env_rotation);
-  *polar_out = polar;
   return vec3<f32>(
     cosine * map_x + sine * map_z,
     cos(polar),
@@ -881,19 +888,20 @@ fn lgt_eval_hdri_texel(direction: vec3<f32>) -> vec3<f32> {
   let frac_y = tex_y - y0_f;
   let cols = i32(width);
   let rows = i32(height);
-
-  var accum = vec3<f32>(0.0);
-  for (var corner = 0u; corner < 4u; corner += 1u) {
-    let dx = i32(corner & 1u);
-    let dy = i32(corner >> 1u);
-    let col = u32(((i32(x0_f) + dx) % cols + cols) % cols);
-    let row = u32(clamp(i32(y0_f) + dy, 0, rows - 1));
-    let weight_x = select(1.0 - frac_x, frac_x, dx == 1);
-    let weight_y = select(1.0 - frac_y, frac_y, dy == 1);
-    let texel = environment_texels[row * width + col].xyz;
-    accum += texel * (weight_x * weight_y);
-  }
-  return accum;
+  let base_x = i32(x0_f);
+  let base_y = i32(y0_f);
+  let col0 = u32((base_x % cols + cols) % cols);
+  let col1 = u32(select(i32(col0) + 1, 0, i32(col0) + 1 >= cols));
+  let row0 = u32(clamp(base_y, 0, rows - 1));
+  let row1 = u32(clamp(base_y + 1, 0, rows - 1));
+  let weight_x0 = 1.0 - frac_x;
+  let weight_y0 = 1.0 - frac_y;
+  let row0_base = row0 * width;
+  let row1_base = row1 * width;
+  return environment_texels[row0_base + col0].xyz * (weight_x0 * weight_y0)
+    + environment_texels[row0_base + col1].xyz * (frac_x * weight_y0)
+    + environment_texels[row1_base + col0].xyz * (weight_x0 * frac_y)
+    + environment_texels[row1_base + col1].xyz * (frac_x * frac_y);
 }
 
 fn lgt_eval_hdri_radiance(direction: vec3<f32>) -> vec3<f32> {
