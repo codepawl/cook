@@ -243,7 +243,8 @@ fn create_blas_plan_for_slice(device: &wgpu::Device, spec: BlasSliceSpec) -> Bla
     let blas = device.create_blas(
         &wgpu::CreateBlasDescriptor {
             label: Some("cycles mesh blas"),
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+                | wgpu::AccelerationStructureFlags::ALLOW_COMPACTION,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         },
         wgpu::BlasGeometrySizeDescriptors::Triangles {
@@ -254,6 +255,21 @@ fn create_blas_plan_for_slice(device: &wgpu::Device, spec: BlasSliceSpec) -> Bla
         blas,
         geometry_sizes,
         geometry_vertex_starts,
+    }
+}
+
+fn compact_built_blas_plans(device: &wgpu::Device, queue: &wgpu::Queue, plans: &mut [BlasBuildPlan]) {
+    if plans.is_empty() {
+        return;
+    }
+    for plan in plans.iter() {
+        plan.blas.prepare_compaction_async(|_| {});
+    }
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    for plan in plans.iter_mut() {
+        if plan.blas.ready_for_compaction() {
+            plan.blas = queue.compact_blas(&plan.blas);
+        }
     }
 }
 
@@ -405,16 +421,25 @@ pub(crate) fn update_cycles_geometry(
 
     let mut previous_meshes: Vec<Option<HeldMesh>> = std::mem::take(&mut acceleration.meshes).into_iter().map(Some).collect();
     let rebuilt_buffer = (!rebuilt_specs.is_empty()).then(|| create_vertex_buffer(device, &changed_vertices));
-    let rebuilt_plans: Vec<BlasBuildPlan> =
+    let mut rebuilt_plans: Vec<BlasBuildPlan> =
         rebuilt_specs.iter().map(|(_, spec)| create_blas_plan_for_slice(device, *spec)).collect();
+    if let Some(buffer) = &rebuilt_buffer {
+        let build_entries: Vec<wgpu::BlasBuildEntry> = rebuilt_plans.iter().map(|plan| blas_build_entry(plan, buffer)).collect();
+        let mut blas_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("cycles geometry update blas build"),
+        });
+        blas_encoder.build_acceleration_structures(build_entries.iter(), std::iter::empty());
+        queue.submit(Some(blas_encoder.finish()));
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        drop(build_entries);
+        compact_built_blas_plans(device, queue, &mut rebuilt_plans);
+    }
 
     let mut next_meshes: Vec<HeldMesh> = Vec::with_capacity(mesh_plan.meshes.len());
     let mut rebuilt_position = 0;
-    let mut plan_to_build: Vec<usize> = Vec::new();
     for (mesh_index, (blas_index, spec)) in mesh_plan.meshes.iter().enumerate() {
         if changed[mesh_index] {
             let rebuilt_plan = &rebuilt_plans[rebuilt_position];
-            plan_to_build.push(rebuilt_position);
             rebuilt_position += 1;
             next_meshes.push(HeldMesh {
                 blas_index: *blas_index,
@@ -433,17 +458,12 @@ pub(crate) fn update_cycles_geometry(
     acceleration.instance_mesh_indices = mesh_plan.instance_mesh_indices;
     place_tlas_instances(acceleration, instance_bytes);
 
-    let build_entries: Vec<wgpu::BlasBuildEntry> = match &rebuilt_buffer {
-        Some(buffer) => rebuilt_plans.iter().map(|plan| blas_build_entry(plan, buffer)).collect(),
-        None => Vec::new(),
-    };
     let mut build_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("cycles geometry update build"),
+        label: Some("cycles geometry update tlas build"),
     });
-    build_encoder.build_acceleration_structures(build_entries.iter(), std::iter::once(&acceleration.tlas));
+    build_encoder.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), std::iter::once(&acceleration.tlas));
     queue.submit(Some(build_encoder.finish()));
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    drop(build_entries);
     Ok(())
 }
 
@@ -596,11 +616,21 @@ pub(crate) fn build_cycles_acceleration_structure(
     let mesh_plan = plan_meshes(instance_bytes, instance_count, triangle_count)?;
     let vertices = unpack_v2_triangle_vertices(triangle_bytes, triangle_count);
     let vertex_buffer = create_vertex_buffer(device, &vertices);
-    let plans: Vec<BlasBuildPlan> = mesh_plan
+    let mut plans: Vec<BlasBuildPlan> = mesh_plan
         .meshes
         .iter()
         .map(|(_, spec)| create_blas_plan_for_slice(device, *spec))
         .collect();
+
+    let blas_entries: Vec<wgpu::BlasBuildEntry> = plans.iter().map(|plan| blas_build_entry(plan, &vertex_buffer)).collect();
+    let mut blas_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("cycles blas build"),
+    });
+    blas_encoder.build_acceleration_structures(blas_entries.iter(), std::iter::empty());
+    queue.submit(Some(blas_encoder.finish()));
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    drop(blas_entries);
+    compact_built_blas_plans(device, queue, &mut plans);
 
     let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
         label: Some("cycles scene tlas"),
@@ -618,14 +648,12 @@ pub(crate) fn build_cycles_acceleration_structure(
         ));
     }
 
-    let blas_entries: Vec<wgpu::BlasBuildEntry> = plans.iter().map(|plan| blas_build_entry(plan, &vertex_buffer)).collect();
-    let mut build_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some("cycles accel build"),
+    let mut tlas_encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("cycles tlas build"),
     });
-    build_encoder.build_acceleration_structures(blas_entries.iter(), std::iter::once(&tlas));
-    queue.submit(Some(build_encoder.finish()));
+    tlas_encoder.build_acceleration_structures(std::iter::empty::<&wgpu::BlasBuildEntry>(), std::iter::once(&tlas));
+    queue.submit(Some(tlas_encoder.finish()));
     let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    drop(blas_entries);
 
     let meshes = mesh_plan
         .meshes
