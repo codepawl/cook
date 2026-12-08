@@ -379,14 +379,15 @@ A frame may change these words of the 336 byte block: the camera, lens, aperture
     </picture>
   </a>
   <br>
-  <sub>Cook is the path tracer of Crucible, made by CodePawl, an independent 3D studio in Vietnam.</sub>
+  <sub>Cook is the path tracer of Crucible, made by CodePawl, a 3D research company in Vietnam.</sub>
   <br>
   <sub>
-    <a href="https://codepawl.com">Website</a> ·
-    <a href="https://x.com/codepawl">X</a> ·
-    <a href="https://github.com/codepawl">GitHub</a> ·
-    <a href="https://huggingface.co/codepawl">Hugging Face</a> ·
-    <a href="https://www.youtube.com/@codepawlhq">YouTube</a> ·
-    <a href="https://www.threads.com/@codepawl">Threads</a>
+    <a href="https://codepawl.com">Website</a> |
+    <a href="https://x.com/codepawl">X</a> |
+    <a href="https://github.com/codepawl">GitHub</a> |
+    <a href="https://huggingface.co/codepawl">Hugging Face</a> |
+    <a href="https://www.youtube.com/@codepawlhq">YouTube</a> |
+    <a href="https://www.threads.com/@codepawl">Threads</a> |
+      <a href="https://www.linkedin.com/company/codepawl/">LinkedIn</a>
   </sub>
 </p>
