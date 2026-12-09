@@ -1,0 +1,54 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: en-US
+
+reviews:
+  profile: chill
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  suggested_labels: false
+  auto_apply_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+  poem: false
+  enable_prompt_for_ai_agents: true
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!**/package-lock.json"
+    - "!**/target/**"
+    - "!**/build/**"
+    - "!**/fixtures/**"
+    - "!**/output/**"
+  path_instructions:
+    - path: "src/**"
+      instructions: |
+        Focus on Rust memory/unsafe invariants, GPU/Vulkan synchronization and leaks, numeric determinism (NaN/inf guards, seed reproducibility), and clear error handling. Skip subjective style nitpicks.
+    - path: "tools/**"
+      instructions: |
+        Focus on Rust memory/unsafe invariants, GPU/Vulkan synchronization, and deterministic outputs. Skip subjective style nitpicks.
+    - path: "*.mjs"
+      instructions: |
+        Focus on binary packing layout correctness, bounds checks, and public boundary input validation.
+    - path: "tests/**"
+      instructions: |
+        Flag weakened assertions, skipped tests, or timing-sensitive flakiness.
+
+chat:
+  auto_reply: true
+  art: false
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "CONTRIBUTING.md"
+      - "FORMAT-v2.md"
